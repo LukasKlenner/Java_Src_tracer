@@ -246,6 +246,17 @@ class Benchmark:
         return by_id(m for m, r in self.mutants.items() if r["status"] == "valid")
 
     @cached_property
+    def equivalent(self):
+        """Valid mutants labelled equivalent (MutantBench); empty for mutants generated with Major."""
+        return by_id(m for m in self.valid if self.mutants[m].get("equivalent") == "true")
+
+    @cached_property
+    def killable(self):
+        """Valid mutants not labelled equivalent: the denominator of the mutation score."""
+        equivalent = set(self.equivalent)
+        return [m for m in self.valid if m not in equivalent]
+
+    @cached_property
     def approaches(self):
         present = {a for _, a, _ in self.runs}
         return [a for a in APPROACHES if a in present]
@@ -268,6 +279,7 @@ class Benchmark:
         return {r.mutant for r in self.runs_of(approach, seed=seed) if r.killed}
 
     def scores(self, approach):
-        """Mutation score per seed with at least one run of the approach."""
-        return [len(self.killed(approach, s)) / len(self.valid)
+        """Mutation score (killed / killable mutants) per seed with at least one run of the approach."""
+        killable = set(self.killable)
+        return [len(self.killed(approach, s) & killable) / len(killable)
                 for s in self.seeds if self.runs_of(approach, seed=s)]

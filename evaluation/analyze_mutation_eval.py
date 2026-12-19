@@ -31,10 +31,12 @@ class ApproachSummary:
     program: str
     approach: str
     valid_mutants: int
-    score: float  # killed / valid mutants, mean over seeds
+    killable_mutants: int  # valid mutants not labelled equivalent (MutantBench)
+    score: float  # killed / killable mutants, mean over seeds
     score_min: float
     score_max: float
-    killed_any_seed: int
+    killed_any_seed: int  # killable mutants killed in any seed
+    equivalent_killed: int  # mutants labelled equivalent but killed in any seed (false positives or wrong labels)
     wall_limit_runs: int
     error_runs: int
     missing_runs: int
@@ -172,8 +174,10 @@ def summarize(bench, approach):
     to_key = [t for r in runs if (t := r.time_to_key_s) is not None]
     return ApproachSummary(
         program=bench.name, approach=approach, valid_mutants=len(bench.valid),
+        killable_mutants=len(bench.killable),
         score=mean(scores), score_min=min(scores), score_max=max(scores),
-        killed_any_seed=len(bench.killed(approach)),
+        killed_any_seed=len(bench.killed(approach) & set(bench.killable)),
+        equivalent_killed=len(bench.killed(approach) & set(bench.equivalent)),
         wall_limit_runs=sum(r.status == "wall_limit" for r in runs),
         error_runs=sum(r.status == "error" for r in runs),
         missing_runs=len(bench.valid) * len(bench.seeds) - len(runs),
@@ -340,6 +344,8 @@ def print_summary(report):
     print("=" * 78)
     print("%s: %d valid mutants (%s), seeds: %s" % (bench.name, len(bench.valid), ", ".join(
         "%s %d" % kv for kv in sorted(statuses.items())), ", ".join(bench.seeds)))
+    if bench.equivalent:
+        print("  %d labelled equivalent; the score counts the other %d" % (len(bench.equivalent), len(bench.killable)))
 
     section("Mutation score and inputs flagged as buggy (all runs on mutants):")
     rows = []
@@ -349,7 +355,7 @@ def print_summary(report):
             score += " (%.0f-%.0f)" % (100 * s.score_min, 100 * s.score_max)
         flagged = "-" if s.flagged_inputs is None else "%d/%d (%s)" % (
             s.flagged_inputs, s.inputs, pct(s.flagged_inputs, s.inputs))
-        rows.append([APPROACH_LABELS[s.approach], score, "%d/%d" % (s.killed_any_seed, s.valid_mutants), flagged,
+        rows.append([APPROACH_LABELS[s.approach], score, "%d/%d" % (s.killed_any_seed, s.killable_mutants), flagged,
                      s.wall_limit_runs, s.error_runs, s.missing_runs])
     print_table(["approach", "score", "killed(any)", "flagged inputs", "wall", "error", "todo"], rows)
 
@@ -379,8 +385,13 @@ def print_kill_sets(report, survivors):
         for a in kills:
             if a != "crash":
                 print("  %-16s: %d mutants beyond crash-only fuzzing" % (a, len(kills[a] - kills["crash"])))
-    alive = valid - set().union(*kills.values())
+    equivalent = set(bench.equivalent)
+    alive = valid - equivalent - set().union(*kills.values())
     print("  not killed by any approach (possibly equivalent): %d %s" % (len(alive), by_id(alive)))
+    if equivalent:
+        print("  labelled equivalent (%d) but killed (false positive or wrong label):" % len(equivalent))
+        for a in bench.approaches:
+            print("    %-16s: %d %s" % (a, len(kills[a] & equivalent), by_id(kills[a] & equivalent)))
 
     key_runs = bench.runs_of("key")
     if key_runs:
