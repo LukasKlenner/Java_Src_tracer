@@ -101,7 +101,9 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
                     md.getType()
             );
             int id = createNewFunctionId(signature);
-            body.addStatement(0, parseTracerCall(TracerMethod.FUNCTION_CALL, id));
+            // The start method records its own entry only for recursive calls (see Trace._LIFECYCLE_FUNC).
+            TracerMethod entry = isLifecycleMethod(md) ? TracerMethod.LIFECYCLE_FUNC : TracerMethod.FUNCTION_CALL;
+            body.addStatement(0, parseTracerCall(entry, id));
             stats.incrementMethodCount();
         }
 
@@ -119,7 +121,7 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
     /**
      * Replaces the lifecycle method body with:
      * trace_start("<ClassName>");
-     * try { _LIFECYCLE_TRY(); _FUNC(id); <original statements...> }
+     * try { _LIFECYCLE_TRY(); _LIFECYCLE_FUNC(id); <original statements...> }
      * catch (Throwable e) { _LIFECYCLE_CATCH(...); throw e; }
      * finally { _LIFECYCLE_TRY_END(); trace_end(); }
      * <p>

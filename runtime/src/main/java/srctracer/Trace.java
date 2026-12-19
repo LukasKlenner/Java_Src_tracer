@@ -98,6 +98,10 @@ public final class Trace {
         write("J" + Long.toHexString(catchIndex));
     }
 
+    // Function entry of the start method: recorded only for its recursive calls. The outermost invocation is where
+    // the KeY proof obligation starts (in the method body), so a call event there would not be consumed.
+    public static void _LIFECYCLE_FUNC(int id) { if (lifecycleDepth > 1) _FUNC(id); }
+
     // try/catch the instrumenter wraps around the start method; only recorded for its outermost invocation.
     // _LIFECYCLE_TRY_END is called in the finally block, so it is skipped if the method threw.
     public static void _LIFECYCLE_TRY()     { if (lifecycleDepth == 1) _TRY(); }

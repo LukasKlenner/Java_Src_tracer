@@ -52,11 +52,10 @@ public class TraceRecordingTest {
         }
 
         try {
-            Main.main(new String[]{
-                    "trace",
-                    "-o", tempDir.toAbsolutePath().toString(),
-                    inputFile.toAbsolutePath().toString()
-            });
+            java.util.List<String> cli = new java.util.ArrayList<>(java.util.List.of("trace"));
+            cli.addAll(startMethodOptions(testDir));
+            cli.addAll(java.util.List.of("-o", tempDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
+            Main.main(cli.toArray(String[]::new));
         } catch (Exception e) {
             System.out.println("Exception during trace recording for test case: " + testName);
             e.printStackTrace();
@@ -73,6 +72,13 @@ public class TraceRecordingTest {
 
         assertEquals(expectedTrace, actualTrace,
                 "Trace mismatch for test case: " + testName);
+    }
+
+    /** CLI options of the test case: --start-method if the test directory has a start-method.txt. */
+    static java.util.List<String> startMethodOptions(Path testDir) throws IOException {
+        Path file = testDir.resolve("start-method.txt");
+        return Files.isRegularFile(file) ? java.util.List.of("--start-method", Files.readString(file).strip())
+                : java.util.List.of();
     }
 
     private static String getNormalizedTrace(Path traceFile) {

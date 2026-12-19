@@ -59,12 +59,10 @@ public class KeYRetracingTest {
         }
 
         try {
-            Main.main(new String[]{
-                    "annotate",
-                    "--strictRetracing",
-                    "-o", tempDir.toAbsolutePath().toString(),
-                    inputFile.toAbsolutePath().toString()
-            });
+            java.util.List<String> cli = new java.util.ArrayList<>(java.util.List.of("annotate", "--strictRetracing"));
+            cli.addAll(TraceRecordingTest.startMethodOptions(testDir));
+            cli.addAll(java.util.List.of("-o", tempDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
+            Main.main(cli.toArray(String[]::new));
         } catch (Exception e) {
             System.out.println("Exception during trace recording for test case: " + testName);
             // silently ignore exceptions, as we are only interested in the trace output
