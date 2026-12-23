@@ -26,6 +26,7 @@ import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.IfStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.stmt.SwitchStmt;
+import com.github.javaparser.resolution.UnsolvedSymbolException;
 import com.github.javaparser.resolution.declarations.ResolvedEnumConstantDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedFieldDeclaration;
 import com.github.javaparser.resolution.types.ResolvedPrimitiveType;
@@ -206,7 +207,7 @@ public final class ImplicitExceptionEmitter {
                 // For a plain type name (e.g. Math), extractToTemp returns it as-is (simple);
                 // for an expression (e.g. getObj().staticMethod()), a temp is created so the
                 // call executes in `out` before argument temps.
-                scopeTemp = extractToTemp(mc.getScope().get(), out);
+                scopeTemp = extractToTemp(mc.getScope().get(), mc.getArguments(), out);
                 rewritten.setScope(scopeTemp);
             }
         }
@@ -214,7 +215,7 @@ public final class ImplicitExceptionEmitter {
         // §15.12.4.2 – arguments left-to-right. extractToTemp ensures complex arguments
         // (including inner method calls) are fully executed in `out` before the null check.
         for (int i = 0; i < mc.getArguments().size(); i++) {
-            rewritten.setArgument(i, extractToTemp(mc.getArgument(i), out));
+            rewritten.setArgument(i, extractToTemp(mc.getArgument(i), after(mc.getArguments(), i), out));
         }
 
         // NPE fires at invocation (after all operands); only for instance calls.
@@ -245,7 +246,7 @@ public final class ImplicitExceptionEmitter {
      * Both checks fire after both operands are fully evaluated.
      */
     private Expression emitArrayAccess(ArrayAccessExpr aa, NodeList<Statement> out) {
-        Expression arr = extractToTemp(aa.getName(), out);
+        Expression arr = extractToTemp(aa.getName(), List.of(aa.getIndex()), out);
         Expression idx = extractToTemp(aa.getIndex(), out);
         out.add(nullCheck(arr));
         out.add(boundsCheck(arr, idx));
@@ -277,8 +278,8 @@ public final class ImplicitExceptionEmitter {
         boolean needsDivisionCheck = isCompoundDivision(ae) && isIntegerCompoundDivision(ae);
 
         if (ae.getTarget() instanceof ArrayAccessExpr aa) {
-            Expression arr = extractToTemp(aa.getName(), out);
-            Expression idx = extractToTemp(aa.getIndex(), out);
+            Expression arr = extractToTemp(aa.getName(), List.of(aa.getIndex(), ae.getValue()), out);
+            Expression idx = extractToTemp(aa.getIndex(), List.of(ae.getValue()), out);
             final Expression val;
             if (isSimpleAssign) {
                 // §15.26.1: RHS evaluated before null/bounds checks (3 → 4 → 5).
@@ -303,7 +304,7 @@ public final class ImplicitExceptionEmitter {
             rewritten.setValue(val);
 
         } else if (ae.getTarget() instanceof FieldAccessExpr fa && !isNullSafe(fa)) {
-            Expression scope = extractToTemp(fa.getScope(), out);
+            Expression scope = extractToTemp(fa.getScope(), List.of(ae.getValue()), out);
             final Expression val;
             if (isSimpleAssign) {
                 // §15.26.1: RHS evaluated before the null check on scope.
@@ -321,10 +322,14 @@ public final class ImplicitExceptionEmitter {
             rewritten.setValue(val);
 
         } else {
-            Expression val = needsDivisionCheck
+            // §15.26.2: a compound assignment uses the value of the variable before the RHS is evaluated.
+            boolean restoreTarget = !isSimpleAssign && mayBeModifiedBy(ae.getTarget(), List.of(ae.getValue()));
+            Expression oldValue = restoreTarget ? declareTemp(ae.getTarget(), out) : null;
+            Expression val = needsDivisionCheck || restoreTarget
                     ? extractToTemp(ae.getValue(), out)
                     : emit(ae.getValue(), out);
             if (needsDivisionCheck) out.add(divisionByZeroCheck(val));
+            if (restoreTarget) out.add(parseStatement(ae.getTarget() + " = " + oldValue + ";"));
             rewritten.setValue(val);
         }
 
@@ -354,7 +359,9 @@ public final class ImplicitExceptionEmitter {
                     out.add(parseStatement(keyword + type + " " + tmp + " = " + emitted + ";"));
                     rewritten.getVariable(i).setInitializer(new NameExpr(tmp));
                 } else {
-                    rewritten.getVariable(i).setInitializer(extractToTemp(init, out));
+                    List<Expression> laterInitializers = vd.getVariables().stream().skip(i + 1)
+                            .flatMap(v -> v.getInitializer().stream()).toList();
+                    rewritten.getVariable(i).setInitializer(extractToTemp(init, laterInitializers, out));
                 }
             }
         }
@@ -411,8 +418,10 @@ public final class ImplicitExceptionEmitter {
 
         for (int i = 0; i < ac.getLevels().size(); i++) {
             if (ac.getLevels().get(i).getDimension().isPresent()) {
+                List<Expression> laterDimensions = ac.getLevels().stream().skip(i + 1)
+                        .flatMap(level -> level.getDimension().stream()).toList();
                 rewritten.getLevels().get(i).setDimension(
-                        extractToTemp(ac.getLevels().get(i).getDimension().get(), out));
+                        extractToTemp(ac.getLevels().get(i).getDimension().get(), laterDimensions, out));
             }
         }
 
@@ -431,7 +440,7 @@ public final class ImplicitExceptionEmitter {
             rewritten.getValues().set(i,
                     elem instanceof ArrayInitializerExpr nested
                             ? emitArrayInitializer(nested, out)
-                            : extractToTemp(elem, out));
+                            : extractToTemp(elem, after(ai.getValues(), i), out));
         }
         return rewritten;
     }
@@ -447,7 +456,7 @@ public final class ImplicitExceptionEmitter {
 
         // §15.9.4 – qualifier evaluated and null-checked before args
         if (oc.getScope().isPresent() && !isNullSafe(oc.getScope().get())) {
-            Expression scope = extractToTemp(oc.getScope().get(), out);
+            Expression scope = extractToTemp(oc.getScope().get(), oc.getArguments(), out);
             rewritten.setScope(scope);
             out.add(nullCheck(scope));
         }
@@ -456,7 +465,7 @@ public final class ImplicitExceptionEmitter {
         // (including inner method calls) is materialized in `out` in evaluation order,
         // consistent with the same fix applied to emitMethodCall.
         for (int i = 0; i < oc.getArguments().size(); i++) {
-            rewritten.setArgument(i, extractToTemp(oc.getArgument(i), out));
+            rewritten.setArgument(i, extractToTemp(oc.getArgument(i), after(oc.getArguments(), i), out));
         }
         return rewritten;
     }
@@ -517,7 +526,7 @@ public final class ImplicitExceptionEmitter {
      */
     private Expression emitDivision(BinaryExpr be, NodeList<Statement> out) {
         BinaryExpr rewritten = be.clone();
-        Expression leftVal  = extractToTemp(be.getLeft(), out);
+        Expression leftVal  = extractToTemp(be.getLeft(), List.of(be.getRight()), out);
         boolean needsCheck  = isIntegerDivision(be);
         // right side needs a temp when a check is needed so the same value
         // appears in both the check condition and the result expression
@@ -534,7 +543,7 @@ public final class ImplicitExceptionEmitter {
 
     private Expression emitRegularBinary(BinaryExpr be, NodeList<Statement> out) {
         BinaryExpr rewritten = be.clone();
-        rewritten.setLeft(extractToTemp(be.getLeft(), out));
+        rewritten.setLeft(extractToTemp(be.getLeft(), List.of(be.getRight()), out));
         rewritten.setRight(extractToTemp(be.getRight(), out));
         return rewritten;
     }
@@ -595,12 +604,75 @@ public final class ImplicitExceptionEmitter {
      * condition and in the rewritten expression) without double evaluation.
      */
     private Expression extractToTemp(Expression expr, NodeList<Statement> out) {
+        return extractToTemp(expr, List.of(), out);
+    }
+
+    /**
+     * As {@link #extractToTemp(Expression, NodeList)}, for an operand that is followed by {@code later} operands of
+     * the same expression. A variable that one of them may modify is copied to a temp as well, because its value has
+     * to be read before they are evaluated (JLS §15.7), e.g. the left {@code j} in {@code a[j] = a[j-- - 1]}.
+     */
+    private Expression extractToTemp(Expression expr, List<Expression> later, NodeList<Statement> out) {
         Expression val = emit(expr, out);
-        if (isSimpleExpression(val)) return val;
+        if (isSimpleExpression(val) && !mayBeModifiedBy(expr, later)) return val;
+        return declareTemp(val, out);
+    }
+
+    /** Declares a fresh temp variable with the value of {@code val} and returns its name. */
+    private Expression declareTemp(Expression val, NodeList<Statement> out) {
         String tmp = freshTmp();
         String keyword = emitFinalVars ? "final var" : "var";
         out.add(parseStatement(keyword + " " + tmp + " = " + val + ";"));
         return new NameExpr(tmp);
+    }
+
+    private static List<Expression> after(NodeList<Expression> operands, int index) {
+        return operands.subList(index + 1, operands.size());
+    }
+
+    /**
+     * True if {@code operand} is a variable that evaluating {@code later} may modify: by an assignment, by
+     * {@code ++}/{@code --} or, for fields, by any method or constructor call.
+     */
+    private static boolean mayBeModifiedBy(Expression operand, List<Expression> later) {
+        if (operand instanceof EnclosedExpr enclosed) return mayBeModifiedBy(enclosed.getInner(), later);
+        if (!(operand instanceof NameExpr variable)) return false;
+
+        boolean modifiedDirectly = later.stream().anyMatch(e ->
+                e.findFirst(AssignExpr.class, a -> isVariable(a.getTarget(), variable)).isPresent()
+                || e.findFirst(UnaryExpr.class, u -> isIncrementOrDecrement(u)
+                        && isVariable(u.getExpression(), variable)).isPresent());
+        if (modifiedDirectly) return true;
+
+        boolean containsCall = later.stream().anyMatch(e ->
+                e.findFirst(MethodCallExpr.class).isPresent() || e.findFirst(ObjectCreationExpr.class).isPresent());
+        return containsCall && isField(variable);
+    }
+
+    /** True if {@code target} is {@code variable} or a field access with the same name ({@code this.x} for {@code x}). */
+    private static boolean isVariable(Expression target, NameExpr variable) {
+        return switch (target) {
+            case EnclosedExpr enclosed -> isVariable(enclosed.getInner(), variable);
+            case NameExpr name -> name.getNameAsString().equals(variable.getNameAsString());
+            case FieldAccessExpr field -> field.getNameAsString().equals(variable.getNameAsString());
+            default -> false;
+        };
+    }
+
+    private static boolean isIncrementOrDecrement(UnaryExpr unary) {
+        return switch (unary.getOperator()) {
+            case PREFIX_INCREMENT, PREFIX_DECREMENT, POSTFIX_INCREMENT, POSTFIX_DECREMENT -> true;
+            default -> false;
+        };
+    }
+
+    /** False for local variables, parameters and names that are not variables (e.g. {@code Math}). */
+    private static boolean isField(NameExpr name) {
+        try {
+            return name.resolve().isField();
+        } catch (UnsolvedSymbolException e) {
+            return false; // type name or a variable added by the instrumentation
+        }
     }
 
     // ── Check-statement builders ─────────────────────────────────────────────

@@ -54,7 +54,8 @@ public class BlockWrappingVisitor extends ModifierVisitor<Void> {
     private static BlockStmt ensureBlock(Statement s) {
         if (s instanceof BlockStmt b) return b;
         BlockStmt block = new BlockStmt();
-        block.addStatement(s);
+        // s itself loses its parent when the caller replaces it with the block
+        block.addStatement(s.clone());
         return block;
     }
 }

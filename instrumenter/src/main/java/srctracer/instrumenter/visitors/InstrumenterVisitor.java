@@ -39,10 +39,11 @@ import java.util.Optional;
 import static com.github.javaparser.StaticJavaParser.parseType;
 import static srctracer.instrumenter.Instrumenter.MAIN_LIFECYCLE_CATCH_PARAM;
 import static srctracer.util.JavaParserUtil.alwaysExits;
+import static srctracer.util.JavaParserUtil.alwaysExitsLoop;
+import static srctracer.util.JavaParserUtil.findBreakTarget;
 import static srctracer.util.JavaParserUtil.findEnclosingReturnType;
 import static srctracer.util.JavaParserUtil.insertAfter;
 import static srctracer.util.JavaParserUtil.insertBefore;
-import static srctracer.util.JavaParserUtil.isBreakForSwitch;
 import static srctracer.util.JavaParserUtil.isInsideLambda;
 import static srctracer.util.JavaParserUtil.isNarrowPrimitive;
 import static srctracer.util.JavaParserUtil.isSimpleExpression;
@@ -55,6 +56,9 @@ import static srctracer.util.JavaParserUtil.unwrapEnclosed;
 import static srctracer.util.JavaParserUtil.wrapInSwitchExpression;
 
 public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
+
+    /** The trace has 6 bits for the index of the switch entry. */
+    private static final int MAX_SWITCH_ENTRIES = 64;
 
     private final FunctionDatabaseWriter functionDatabaseWriter;
     private final boolean implicitExceptions;
@@ -323,7 +327,10 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
     @Override
     public Visitable visit(DoStmt n, Void a) {
         super.visit(n, a);
-        instrumentLoop(n, (BlockStmt) n.getBody());
+        // The first execution of the body has no condition, so only the evaluated conditions are recorded
+        // (not the body entry): do s while (e) is retraced as s; while (e) s.
+        n.setCondition(parseTracerCallExpr(TracerMethod.COND, n.getCondition()));
+        stats.incrementLoopCount();
         return n;
     }
 
@@ -353,7 +360,9 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
     public Visitable visit(BreakStmt n, Void a) {
         super.visit(n, a);
         if (n.getLabel().isPresent()) return n;     // labeled break — skip for now
-        if (isBreakForSwitch(n)) return n;          // switch break — not a loop exit
+        Statement target = findBreakTarget(n).orElse(null);
+        if (target instanceof SwitchStmt) return n; // switch break — not a loop exit
+        if (target instanceof DoStmt) return n;     // do-while has no _LOOP_END to suppress
         insertBefore(n, parseTracerCall(TracerMethod.BREAK));
         return n;
     }
@@ -370,6 +379,14 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
         insertBefore(n, parseStatement("boolean " + flag + " = true;"));
 
         NodeList<SwitchEntry> entries = n.getEntries();
+        // without a default, an empty one records that no case matched (index = number of cases)
+        if (entries.stream().noneMatch(e -> e.getLabels().isEmpty())) {
+            entries.add(new SwitchEntry());
+        }
+        if (entries.size() > MAX_SWITCH_ENTRIES) {
+            throw new IllegalArgumentException("Switch statement with more than " + MAX_SWITCH_ENTRIES
+                    + " entries (including the default) is not supported.");
+        }
         for (int i = 0; i < entries.size(); i++) {
             SwitchEntry entry = entries.get(i);
             Statement caseRecord = parseStatement(
@@ -398,7 +415,7 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
 
         // Append _TRY_END only if the body can fall through; otherwise Java
         // would reject the trailing call as unreachable code.
-        if (!alwaysExits(tryBlock)) {
+        if (!alwaysExitsLoop(tryBlock)) {
             tryBlock.addStatement(parseTracerCall(TracerMethod.TRY_END));
         }
 

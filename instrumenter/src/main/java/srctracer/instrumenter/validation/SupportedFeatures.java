@@ -99,6 +99,9 @@ class SupportedFeatures {
             new Feature(IfStmt.class),
             new Feature(SwitchStmt.class),
             new Feature("standard switch entry", SwitchEntry.class, SupportedFeatures::isSupportedSwitchEntry),
+            // KeY splits such an entry into one entry per label, so the recorded entry index would not fit
+            new Feature("one label per switch entry (write 'case 1: case 2:' instead of 'case 1, 2:')",
+                    SwitchEntry.class, e -> e.getLabels().size() <= 1),
 
             // Exception handling
             new Feature(TryStmt.class),

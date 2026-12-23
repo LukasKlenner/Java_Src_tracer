@@ -1,7 +1,6 @@
 package srctracer.instrumenter.visitors.implicit;
 
 import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.ArrayAccessExpr;
@@ -15,12 +14,15 @@ import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
 import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.BreakStmt;
+import com.github.javaparser.ast.stmt.ContinueStmt;
 import com.github.javaparser.ast.stmt.DoStmt;
 import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
 import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.ForEachStmt;
 import com.github.javaparser.ast.stmt.ForStmt;
 import com.github.javaparser.ast.stmt.IfStmt;
+import com.github.javaparser.ast.stmt.LabeledStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.stmt.SwitchStmt;
@@ -32,8 +34,13 @@ import com.github.javaparser.ast.visitor.Visitable;
 import srctracer.instrumenter.visitors.AbstractInstrumenterVisitor;
 import srctracer.instrumenter.visitors.InstrumenterVisitor;
 
+import java.util.List;
+
 import static srctracer.instrumenter.Instrumenter.MAIN_LIFECYCLE_CATCH_PARAM;
 import static srctracer.util.JavaParserUtil.alwaysExitsLoop;
+import static srctracer.util.JavaParserUtil.findContinues;
+import static srctracer.util.JavaParserUtil.insertBefore;
+import static srctracer.util.JavaParserUtil.replaceStatement;
 import static srctracer.util.JavaParserUtil.resolvedToAstType;
 import static srctracer.util.JavaParserUtil.wrapInSwitchExpression;
 
@@ -102,6 +109,9 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
 
     @Override
     public Visitable visit(WhileStmt n, Void a) {
+        if (!findContinues(n.getBody()).isEmpty()) {
+            n.setBody(new BlockStmt(new NodeList<>(copyLoopBody(n.getBody()))));
+        }
         super.visit(n, a);
         addImplicitExceptionChecks(n);
         return n;
@@ -109,18 +119,18 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
 
     @Override
     public Visitable visit(ForStmt n, Void a) {
-        WhileStmt whileStmt = rewriteForToWhile(n);
-        replaceStatement(n, whileStmt);
-        whileStmt.accept(this, a);
-        return whileStmt;
+        BlockStmt block = rewriteForToWhile(n);
+        replaceStatement(n, block);
+        block.accept(this, a);
+        return block;
     }
 
     @Override
     public Visitable visit(DoStmt n, Void a) {
-        BlockStmt block = rewriteDoWhileToWhile(n);
-        replaceStatement(n, block);
-        block.accept(this, a);
-        return block;
+        WhileStmt whileStmt = rewriteDoWhileToWhile(n);
+        replaceStatement(n, whileStmt);
+        whileStmt.accept(this, a);
+        return whileStmt;
     }
 
     @Override
@@ -198,7 +208,7 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
 
         if (checks.isEmpty()) return;
 
-        addBeforeStatement(stmt, checks);
+        insertBefore(stmt, checks);
 
         // Loop conditions must be re-evaluated at the end of the loop body
         if (stmt instanceof WhileStmt ws && !alwaysExitsLoop(ws.getBody())) {
@@ -209,31 +219,34 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
 
     // ── Loop rewriting (for/do-while/for-each → while) ───────────────────────
 
-    private WhileStmt rewriteForToWhile(ForStmt forStmt) {
-        addBeforeStatement(forStmt,
-                new NodeList<>(forStmt.getInitialization().stream()
-                        .map(ExpressionStmt::new).toList()));
-
+    private BlockStmt rewriteForToWhile(ForStmt forStmt) {
         WhileStmt whileStmt = new WhileStmt();
         whileStmt.setCondition(forStmt.getCompare()
                 .orElse(new BooleanLiteralExpr(true)).clone());
         BlockStmt body = new BlockStmt();
-        body.getStatements().add(forStmt.getBody().clone());
-        body.getStatements().addAll(forStmt.getUpdate().stream()
-                .map(ExpressionStmt::new).map(Statement::clone).toList());
+        body.addStatement(copyLoopBody(forStmt.getBody()));
+        if (!alwaysExitsLoop(body)) {
+            forStmt.getUpdate().forEach(u -> body.addStatement(u.clone()));
+        }
         whileStmt.setBody(body);
-        return whileStmt;
-    }
-
-    private BlockStmt rewriteDoWhileToWhile(DoStmt doStmt) {
-        WhileStmt whileStmt = new WhileStmt();
-        whileStmt.setCondition(doStmt.getCondition().clone());
-        whileStmt.setBody(doStmt.getBody().clone());
 
         BlockStmt outer = new BlockStmt();
-        outer.getStatements().add(doStmt.getBody().clone());
-        outer.getStatements().add(whileStmt);
+        forStmt.getInitialization().forEach(i -> outer.addStatement(i.clone()));
+        outer.addStatement(whileStmt);
         return outer;
+    }
+
+    /** {@code do s while (e);} becomes {@code while (true) { s; if (!e) break; }}. */
+    private WhileStmt rewriteDoWhileToWhile(DoStmt doStmt) {
+        BlockStmt body = new BlockStmt();
+        body.addStatement(copyLoopBody(doStmt.getBody()));
+        if (!alwaysExitsLoop(body)) {
+            body.addStatement(new IfStmt(
+                    new UnaryExpr(doStmt.getCondition().clone(), UnaryExpr.Operator.LOGICAL_COMPLEMENT),
+                    new BlockStmt(new NodeList<>(new BreakStmt())),
+                    null));
+        }
+        return new WhileStmt(new BooleanLiteralExpr(true), body);
     }
 
     private BlockStmt rewriteForEachToWhile(ForEachStmt forEachStmt) {
@@ -271,21 +284,22 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
                 BinaryExpr.Operator.LESS
         ));
 
-        BlockStmt body = new BlockStmt();
-        body.addStatement(forEachStmt.getBody().clone());
-
         // Type variable = array[index];  (inserted after _LOOP_BODY at position 0)
         VariableDeclarator element = new VariableDeclarator(
                 variable.getType().clone(),
                 variable.getNameAsString(),
                 new ArrayAccessExpr(new NameExpr(arrayTmp), new NameExpr(indexTmp))
         );
-        body.getStatement(0).asBlockStmt().addStatement(1,
-                new ExpressionStmt(new VariableDeclarationExpr(element)));
+        BlockStmt loopBody = forEachStmt.getBody().clone().asBlockStmt();
+        loopBody.addStatement(1, new ExpressionStmt(new VariableDeclarationExpr(element)));
+        BlockStmt body = new BlockStmt();
+        body.addStatement(copyLoopBody(loopBody));
 
         // index++;
-        body.addStatement(new ExpressionStmt(
-                new UnaryExpr(new NameExpr(indexTmp), UnaryExpr.Operator.POSTFIX_INCREMENT)));
+        if (!alwaysExitsLoop(body)) {
+            body.addStatement(new ExpressionStmt(
+                    new UnaryExpr(new NameExpr(indexTmp), UnaryExpr.Operator.POSTFIX_INCREMENT)));
+        }
 
         whileStmt.setBody(body);
 
@@ -312,19 +326,15 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
         WhileStmt whileStmt = new WhileStmt();
         whileStmt.setCondition(new MethodCallExpr(new NameExpr(iteratorTmp), "hasNext"));
 
-        BlockStmt body = new BlockStmt();
-        body.addStatement(forEachStmt.getBody().clone());
-
         // Type variable = iterator.next();  (inserted after _LOOP_BODY at position 0)
         VariableDeclarator element = new VariableDeclarator(
                 variable.getType().clone(),
                 variable.getNameAsString(),
                 new MethodCallExpr(new NameExpr(iteratorTmp), "next")
         );
-        body.getStatement(0).asBlockStmt().addStatement(1,
-                new ExpressionStmt(new VariableDeclarationExpr(element)));
-
-        whileStmt.setBody(body);
+        BlockStmt loopBody = forEachStmt.getBody().clone().asBlockStmt();
+        loopBody.addStatement(1, new ExpressionStmt(new VariableDeclarationExpr(element)));
+        whileStmt.setBody(new BlockStmt(new NodeList<>(copyLoopBody(loopBody))));
 
         BlockStmt outer = new BlockStmt();
         outer.addStatement(new ExpressionStmt(new VariableDeclarationExpr(iterator)));
@@ -332,26 +342,18 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
         return outer;
     }
 
-    // ── AST manipulation helpers ─────────────────────────────────────────────
+    /**
+     * Copy of a loop body that is followed by further statements (update, re-evaluation of the condition) in the
+     * rewritten loop. A continue of the loop must still execute these, so it becomes a break out of the body.
+     */
+    private Statement copyLoopBody(Statement loopBody) {
+        Statement body = loopBody.clone();
+        List<ContinueStmt> continues = findContinues(body);
+        if (continues.isEmpty()) return body;
 
-    private static void addBeforeStatement(Statement stmt, NodeList<? extends Statement> statements) {
-        Node parent = stmt.getParentNode().orElse(null);
-        if (parent instanceof BlockStmt block) {
-            int index = block.getStatements().indexOf(stmt);
-            block.getStatements().addAll(index, statements);
-        } else {
-            throw new IllegalStateException("statement is not inside a block: " + stmt);
-        }
-    }
-
-    private static void replaceStatement(Statement toReplace, Statement replacement) {
-        Node parent = toReplace.getParentNode().orElse(null);
-        if (parent instanceof BlockStmt block) {
-            int index = block.getStatements().indexOf(toReplace);
-            block.getStatements().set(index, replacement);
-        } else {
-            throw new IllegalStateException("statement is not inside a block: " + toReplace);
-        }
+        String label = emitter.freshTmp();
+        continues.forEach(c -> c.replace(new BreakStmt(label)));
+        return new LabeledStmt(label, body);
     }
 
 }

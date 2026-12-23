@@ -2,10 +2,14 @@ package srctracer.instrumenter.visitors;
 
 import com.github.javaparser.ast.DataKey;
 import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.nodeTypes.NodeWithStatements;
+import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.LabeledStmt;
 import com.github.javaparser.ast.visitor.ModifierVisitor;
 import com.github.javaparser.ast.visitor.Visitable;
 
 import static srctracer.util.JavaParserUtil.isMainMethod;
+import static srctracer.util.JavaParserUtil.replaceStatement;
 
 /**
  * Shared base for the two instrumentation passes. Provides the
@@ -48,6 +52,23 @@ public abstract class AbstractInstrumenterVisitor extends ModifierVisitor<Void> 
         super.visit(md, a);
         postVisitMethod(md);
         return md;
+    }
+
+    /**
+     * JavaParser does not find the locals of the outer block for a statement in a block that is directly inside
+     * another block or switch entry ({@code StatementContext.solveSymbolAsValue} skips one level). Inside a labeled
+     * statement it does, so such a block is labeled while its children are visited.
+     */
+    @Override
+    public Visitable visit(BlockStmt n, Void a) {
+        if (!(n.getParentNode().orElse(null) instanceof NodeWithStatements<?>)) return super.visit(n, a);
+
+        LabeledStmt labeled = new LabeledStmt();
+        replaceStatement(n, labeled);
+        labeled.setStatement(n);
+        super.visit(n, a);
+        replaceStatement(labeled, n);
+        return n;
     }
 
     /**
