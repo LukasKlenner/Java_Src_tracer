@@ -58,20 +58,7 @@ public class KeYRetracingTest {
             fail("Missing expected.trace.txt in " + testDir);
         }
 
-        try {
-            java.util.List<String> cli = new java.util.ArrayList<>(java.util.List.of("annotate", "--strictRetracing"));
-            cli.addAll(TraceRecordingTest.startMethodOptions(testDir));
-            cli.addAll(java.util.List.of("-o", tempDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
-            Main.main(cli.toArray(String[]::new));
-        } catch (Exception e) {
-            System.out.println("Exception during trace recording for test case: " + testName);
-            // silently ignore exceptions, as we are only interested in the trace output
-        }
-
-        Path proofFile = tempDir.resolve("proof.key");
-
-        KeY key = new KeY(proofFile);
-        key.runKey();
+        KeY key = retrace(testName, testDir, inputFile, tempDir);
 
         boolean proofClosed;
 
@@ -83,23 +70,77 @@ public class KeYRetracingTest {
         }
 
         if (!proofClosed) {
-
-            Path preserved = Path.of(
-                    "build",
-                    "failed-test-artifacts",
-                    testName
-            );
-
-            copyDirectory(tempDir, preserved);
-
-            System.err.println(
-                    "Preserved failed test artifacts in: " +
-                            preserved.toAbsolutePath()
-            );
-
+            preserveArtifacts(testName, tempDir);
             fail("At least one goal is not closed.");
         }
 
+    }
+
+    /** The test cases whose input has a contract. */
+    static Stream<Arguments> contractTestCases() throws IOException {
+        return testCases().filter(args -> {
+            try {
+                return Files.readString(((Path) args.get()[1]).resolve("Input.java")).contains("@ ensures");
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    /**
+     * A contradiction between trace and program closes a proof as well. So the proof must stay open if the
+     * postcondition of the test case is replaced by false.
+     */
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("contractTestCases")
+    void testUnprovableContract(
+            String testName,
+            Path testDir,
+            @TempDir Path tempDir) throws Exception {
+
+        Path inputFile = tempDir.resolve("Input.java");
+        Files.writeString(inputFile, Files.readString(testDir.resolve("Input.java"))
+                .replaceAll("@ ensures .*;", "@ ensures false;"));
+
+        Path outputDir = Files.createDirectory(tempDir.resolve("out"));
+        KeY key = retrace(testName, testDir, inputFile, outputDir);
+
+        if (key.readProofResult().status() != KeY.ProofStatus.OPEN) {
+            preserveArtifacts(testName + "-unprovable", outputDir);
+            fail("The proof of a false postcondition is not open: " + key.readProofResult());
+        }
+    }
+
+    /** Traces the input and runs KeY on the resulting proof obligation. */
+    private static KeY retrace(String testName, Path testDir, Path inputFile, Path outputDir) throws Exception {
+        try {
+            java.util.List<String> cli = new java.util.ArrayList<>(java.util.List.of("annotate", "--strictRetracing"));
+            cli.addAll(TraceRecordingTest.startMethodOptions(testDir));
+            cli.addAll(java.util.List.of("-o", outputDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
+            Main.main(cli.toArray(String[]::new));
+        } catch (Exception e) {
+            System.out.println("Exception during trace recording for test case: " + testName);
+            // silently ignore exceptions, as we are only interested in the trace output
+        }
+
+        KeY key = new KeY(outputDir.resolve("proof.key"));
+        key.runKey();
+        return key;
+    }
+
+    private static void preserveArtifacts(String testName, Path outputDir) throws IOException {
+        Path preserved = Path.of(
+                "build",
+                "failed-test-artifacts",
+                testName
+        );
+
+        copyDirectory(outputDir, preserved);
+
+        System.err.println(
+                "Preserved failed test artifacts in: " +
+                        preserved.toAbsolutePath()
+        );
     }
 
     private static void copyDirectory(Path source, Path target) throws IOException {
