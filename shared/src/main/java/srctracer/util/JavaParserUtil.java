@@ -17,8 +17,10 @@ import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
+import com.github.javaparser.ast.nodeTypes.NodeWithStatements;
 import com.github.javaparser.ast.stmt.BlockStmt;
 import com.github.javaparser.ast.stmt.BreakStmt;
+import com.github.javaparser.ast.stmt.ContinueStmt;
 import com.github.javaparser.ast.stmt.DoStmt;
 import com.github.javaparser.ast.stmt.ForEachStmt;
 import com.github.javaparser.ast.stmt.ForStmt;
@@ -38,6 +40,7 @@ import com.github.javaparser.resolution.types.ResolvedType;
 import srctracer.trace.TracerField;
 import srctracer.trace.TracerMethod;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -173,29 +176,38 @@ public class JavaParserUtil {
     }
 
     public static void insertBefore(Node n, Statement newStmt) {
-        Node parent = n.getParentNode().orElse(null);
-        if (parent instanceof BlockStmt block) {
-            int idx = block.getStatements().indexOf(n);
-            if (idx >= 0) block.addStatement(idx, newStmt);
-        } else if (parent instanceof SwitchEntry entry) {
-            int idx = entry.getStatements().indexOf(n);
-            if (idx >= 0) entry.getStatements().add(idx, newStmt);
-        } else {
-            throw new IllegalArgumentException("Node is not inside a BlockStmt or SwitchEntry");
-        }
+        insertBefore(n, new NodeList<>(newStmt));
+    }
+
+    public static void insertBefore(Node n, NodeList<? extends Statement> newStmts) {
+        NodeList<Statement> siblings = enclosingStatements(n);
+        siblings.addAll(indexByIdentity(siblings, n), newStmts);
     }
 
     public static void insertAfter(Node n, Statement newStmt) {
-        Node parent = n.getParentNode().orElse(null);
-        if (parent instanceof BlockStmt block) {
-            int idx = block.getStatements().indexOf(n);
-            if (idx >= 0) block.addStatement(idx + 1, newStmt);
-        } else if (parent instanceof SwitchEntry entry) {
-            int idx = entry.getStatements().indexOf(n);
-            if (idx >= 0) entry.getStatements().add(idx + 1, newStmt);
-        } else {
-            throw new IllegalArgumentException("Node is not inside a BlockStmt or SwitchEntry");
+        NodeList<Statement> siblings = enclosingStatements(n);
+        siblings.add(indexByIdentity(siblings, n) + 1, newStmt);
+    }
+
+    public static void replaceStatement(Statement toReplace, Statement replacement) {
+        NodeList<Statement> siblings = enclosingStatements(toReplace);
+        siblings.set(indexByIdentity(siblings, toReplace), replacement);
+    }
+
+    /** The statement list of the block or switch entry that directly contains {@code n}. */
+    private static NodeList<Statement> enclosingStatements(Node n) {
+        if (n.getParentNode().orElse(null) instanceof NodeWithStatements<?> parent) {
+            return parent.getStatements();
         }
+        throw new IllegalArgumentException("Node is not inside a BlockStmt or SwitchEntry: " + n);
+    }
+
+    /** {@link NodeList#indexOf} compares structurally, so it finds the first of several identical statements. */
+    private static int indexByIdentity(NodeList<Statement> statements, Node n) {
+        for (int i = 0; i < statements.size(); i++) {
+            if (statements.get(i) == n) return i;
+        }
+        throw new IllegalArgumentException("Node is not in the statement list of its parent: " + n);
     }
 
     public static boolean isSimpleExpression(Expression expression) {
@@ -228,17 +240,33 @@ public class JavaParserUtil {
         return false;
     }
 
-    public static boolean isBreakForSwitch(BreakStmt n) {
+    /** The innermost loop or switch statement around {@code n}, i.e. the target of an unlabeled break. */
+    public static Optional<Statement> findBreakTarget(Node n) {
         Node cur = n.getParentNode().orElse(null);
         while (cur != null) {
-            if (cur instanceof SwitchStmt) return true;
-            if (cur instanceof WhileStmt
-                    || cur instanceof DoStmt
-                    || cur instanceof ForStmt
-                    || cur instanceof ForEachStmt) return false;
+            if (cur instanceof SwitchStmt sw) return Optional.of(sw);
+            if (isLoop(cur)) return Optional.of((Statement) cur);
             cur = cur.getParentNode().orElse(null);
         }
-        return false;
+        return Optional.empty();
+    }
+
+    /** The unlabeled continue statements in {@code loopBody} that belong to its loop, not to a nested one. */
+    public static List<ContinueStmt> findContinues(Statement loopBody) {
+        return loopBody.findAll(ContinueStmt.class, c -> {
+            if (c.getLabel().isPresent()) return false;
+            for (Node cur = c; cur != loopBody; cur = cur.getParentNode().orElseThrow()) {
+                if (isLoop(cur)) return false;
+            }
+            return true;
+        });
+    }
+
+    private static boolean isLoop(Node n) {
+        return n instanceof WhileStmt
+                || n instanceof DoStmt
+                || n instanceof ForStmt
+                || n instanceof ForEachStmt;
     }
 
     public static Optional<Type> findEnclosingReturnType(Node n) {
@@ -301,7 +329,7 @@ public class JavaParserUtil {
         return alwaysExitsImpl(s, false);
     }
 
-    /** Like {@link #alwaysExits} but also treats {@link BreakStmt} as an exit (loop context). */
+    /** Like {@link #alwaysExits} but also treats {@code break} and {@code continue} as an exit (loop context). */
     public static boolean alwaysExitsLoop(Statement s) {
         return alwaysExitsImpl(s, true);
     }
@@ -309,7 +337,7 @@ public class JavaParserUtil {
     private static boolean alwaysExitsImpl(Statement s, boolean breakExits) {
         if (s instanceof ReturnStmt) return true;
         if (s instanceof ThrowStmt) return true;
-        if (breakExits && s instanceof BreakStmt) return true;
+        if (breakExits && (s instanceof BreakStmt || s instanceof ContinueStmt)) return true;
         if (s instanceof BlockStmt b) {
             if (b.getStatements().isEmpty()) return false;
             return alwaysExitsImpl(b.getStatement(b.getStatements().size() - 1), breakExits);
@@ -322,6 +350,9 @@ public class JavaParserUtil {
         if (s instanceof SwitchStmt sw) {
             NodeList<SwitchEntry> entries = sw.getEntries();
             if (entries.stream().noneMatch(e -> e.getLabels().isEmpty())) return false; // no default
+            // a break of the switch itself continues after the switch
+            if (!sw.findAll(BreakStmt.class, b -> b.getLabel().isEmpty()
+                    && findBreakTarget(b).orElse(null) == sw).isEmpty()) return false;
 
             boolean currentGroupExits = false;
             for (int i = entries.size() - 1; i >= 0; i--) {

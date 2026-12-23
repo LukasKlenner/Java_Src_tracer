@@ -4,21 +4,13 @@ import srctracer.tools.Jazzer;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.net.URLClassLoader;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import static java.nio.file.StandardCopyOption.COPY_ATTRIBUTES;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
@@ -26,8 +18,7 @@ import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 /**
  * The fuzz command. Jazzer fuzzes the harness ({@code fuzzerTestOneInput}), or --corpus replays an existing corpus.
  * With the key oracle, every corpus entry is traced from the first call of the traced method on, and the trace is
- * verified with KeY ({@link TraceVerifier}). The traced method is the one method outside the harness with a JML
- * contract (or --start-method); if the harness does not declare it, the harness is neither traced nor given to KeY.
+ * verified with KeY ({@link TraceVerifier}); see {@link TracedProgram} for the choice of the traced method.
  * <p>
  * Output: corpus/, jazzer.log and Jazzer's findings (crash-*, timeout-*, oom-*), replay-results.csv (--corpus),
  * key-results.csv, traces and KeY inputs (key oracle).
@@ -39,12 +30,13 @@ final class FuzzCommand {
     /** Per-input timeout of a --corpus replay without --jazzer-timeout (libFuzzer's default). */
     private static final int DEFAULT_REPLAY_TIMEOUT_SECONDS = 1200;
 
-    record Options(FuzzOracle oracle, boolean multiTrace, Path corpus, int duration, Long seed, Integer jazzerTimeout,
+    /** @param multiTrace the proof mode, null if not given */
+    record Options(FuzzOracle oracle, Boolean multiTrace, Path corpus, int duration, Long seed, Integer jazzerTimeout,
                    Integer maxLen, Integer keyTimeout, String keyMemory, int keyJobs, boolean stopOnBug) {
 
         static final class Builder {
             FuzzOracle oracle = FuzzOracle.KEY;
-            boolean multiTrace = true;
+            Boolean multiTrace;
             Path corpus;
             int duration = 15;
             Long seed;
@@ -76,6 +68,7 @@ final class FuzzCommand {
     private Path harnessClassDir;
 
     // key oracle only
+    private TracedProgram tracedProgram;
     private Path tracedClassDir;
     private KeyResultsWriter keyResults;
     private TraceVerifier verifier;
@@ -124,29 +117,12 @@ final class FuzzCommand {
 
     /** Instruments and compiles the traced files and sets up the verifier. */
     private void prepareVerification() throws Exception {
-        ProgramSources sources = args.sources();
-        String method = args.startMethodName() != null ? args.startMethodName() : sources.contractMethodName();
-        ProgramSources traced = sources.declaringFile(method).equals(sources.entryFile())
-                ? sources
-                : sources.withoutEntryFile();
-        System.out.println("Tracing and verifying " + method + " (files: "
-                + traced.files().stream().map(f -> f.relativePath().toString()).toList() + ")");
-
-        // the traced files are instrumented, the harness (if not traced) is compiled as it is
-        Map<ProgramSources.SourceFile, String> compiled =
-                new LinkedHashMap<>(Main.instrumentAll(args, traced, method, runtimeJar));
-        Main.readAll(sources).forEach(compiled::putIfAbsent);
-        tracedClassDir = Main.compileToTempDir(compiled, runtimeJar);
-
-        Path functionDb = args.output().resolve(Main.DEFAULT_FUNCTION_DB_NAME);
-        TraceVerifier.ProofObligation obligation = (dir, traces) -> {
-            Path db = Files.copy(functionDb, dir.resolve(functionDb.getFileName()), REPLACE_EXISTING);
-            KeyAnnotater.annotate(traced, dir, traces, db, method, false);
-        };
+        tracedProgram = new TracedProgram(args);
+        tracedClassDir = tracedProgram.compileInstrumented(runtimeJar);
         keyResults = new KeyResultsWriter(args.output());
-        verifier = options.multiTrace()
-                ? new MultiTraceVerifier(options, args.output(), obligation, keyResults)
-                : new PerTraceVerifier(options, args.output(), obligation, keyResults);
+        verifier = options.multiTrace() == null || options.multiTrace()
+                ? new MultiTraceVerifier(options, args.output(), tracedProgram::createProofObligation, keyResults)
+                : new PerTraceVerifier(options, args.output(), tracedProgram::createProofObligation, keyResults);
         Files.createDirectories(verifier.tracesDir());
     }
 
@@ -214,6 +190,7 @@ final class FuzzCommand {
         System.out.println("Replaying " + entries.size() + " corpus entries from " + options.corpus() + " (oracle: "
                 + options.oracle().cliName() + ", timeout per input: " + timeoutSeconds + "s) ...");
 
+        HarnessRunner runner = new HarnessRunner(harnessClassDir, runtimeJar, className, timeoutSeconds);
         int replayed = 0, failures = 0;
         try (ReplayResultsWriter replayResults = new ReplayResultsWriter(args.output())) {
             for (Path source : entries) {
@@ -223,7 +200,7 @@ final class FuzzCommand {
                 String name = entry.getFileName().toString();
 
                 long start = System.currentTimeMillis();
-                ReplayOutcome outcome = replay(entry, timeoutSeconds);
+                ReplayOutcome outcome = runner.run(Files.readAllBytes(entry));
                 replayResults.write(name, outcome, System.currentTimeMillis() - start);
                 replayed++;
                 if (!outcome.ok()) {
@@ -240,36 +217,6 @@ final class FuzzCommand {
         }
         System.out.println(failures + " of " + replayed + " replayed entries fail on the concrete run");
         return replayed;
-    }
-
-    /**
-     * Runs the uninstrumented harness on the entry in a fresh class loader with assertions enabled (as Jazzer does).
-     * The run happens on a daemon thread, which is abandoned after the timeout (it keeps running until the JVM exits).
-     */
-    private ReplayOutcome replay(Path entry, int timeoutSeconds) throws Exception {
-        byte[] input = Files.readAllBytes(entry);
-        URLClassLoader cl = Main.createClassLoader(harnessClassDir, runtimeJar);
-        cl.setDefaultAssertionStatus(true);
-        FutureTask<ReplayOutcome> task = new FutureTask<>(() -> {
-            Method target = cl.loadClass(className).getMethod(FUZZ_TARGET_METHOD, byte[].class);
-            target.setAccessible(true);
-            try {
-                target.invoke(null, (Object) input);
-                return ReplayOutcome.OK;
-            } catch (InvocationTargetException e) {
-                return ReplayOutcome.exception(e.getCause());
-            }
-        });
-        Thread thread = new Thread(task, "replay-" + entry.getFileName());
-        thread.setDaemon(true);
-        thread.start();
-        try {
-            ReplayOutcome outcome = task.get(timeoutSeconds, TimeUnit.SECONDS);
-            cl.close();
-            return outcome;
-        } catch (TimeoutException e) {
-            return ReplayOutcome.TIMEOUT;
-        }
     }
 
     // ---- tracing ----
@@ -290,23 +237,17 @@ final class FuzzCommand {
         }
     }
 
-    /**
-     * Runs the instrumented harness on the entry and writes the trace of the first call of the traced method. Returns
-     * null (and writes no trace) if the entry does not reach the method: an empty trace would be a prefix of all others.
-     */
+    /** Writes the trace of the entry (see {@link TracedProgram#trace}); null if it does not reach the traced method. */
     private Path traceEntry(Path entry) throws Exception {
         byte[] input = Files.readAllBytes(entry);
         String name = entry.getFileName().toString();
         System.out.println("Tracing corpus entry " + name + " (" + input.length + " bytes) ...");
-        try (URLClassLoader cl = Main.createClassLoader(tracedClassDir, runtimeJar)) {
-            Method target = cl.loadClass(className).getMethod(FUZZ_TARGET_METHOD, byte[].class);
-            byte[] trace = Main.recordTrace(cl, args.binary(), true, () -> Main.invoke(target, input));
-            if (!Main.traceRecorded(cl)) {
-                System.out.println("  " + name + " does not reach the traced method, not verified");
-                return null;
-            }
-            return Files.write(verifier.tracesDir().resolve(Main.traceFileName(name, args.binary())), trace);
+        byte[] trace = tracedProgram.trace(tracedClassDir, runtimeJar, input, Integer.MAX_VALUE);
+        if (trace == null) {
+            System.out.println("  " + name + " does not reach the traced method, not verified");
+            return null;
         }
+        return Files.write(verifier.tracesDir().resolve(Main.traceFileName(name, args.binary())), trace);
     }
 
     // ---- corpus directory ----

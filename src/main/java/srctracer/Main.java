@@ -37,13 +37,17 @@ public class Main {
 
             Inputs are .java files and/or directories (searched recursively; *.instrumented.java and <X>Assert.java
             next to an <X>.java are skipped). The entry class is the one class declaring main (trace, annotate) or
-            fuzzerTestOneInput (fuzz).
+            fuzzerTestOneInput (fuzz, collect, prove).
 
             Commands:
               instrument  Write the instrumented sources
               trace       Instrument, compile and run main; write the trace
               annotate    As trace, then write the KeY proof obligation (proof.key) for the trace
               fuzz        Fuzz with Jazzer (or replay a corpus) and verify the traces of the corpus entries with KeY
+              collect     Evaluation: fuzz <X>Assert.java from the start inputs in --corpus, run every input without
+                          and with asserts, and write the distinct traces (paths)
+              prove       Evaluation: verify the paths written by collect to the same -o, each on its own and all
+                          in one proof
 
             Options:
               -o <dir>                  Output directory (default: <command>-out/<EntryClass>_<timestamp>)
@@ -54,7 +58,7 @@ public class Main {
               --strictRetracing         Strict retracing (annotate)
               --                        Arguments of main (trace, annotate)
 
-            Fuzz options:
+            Fuzz options (collect: --corpus to --max-len; prove: --proof-mode, --key-timeout, --key-memory):
               --oracle <name>           What flags an input as buggy (default: key):
                                           crash    Jazzer on <X>.java, crashes only
                                           runtime  Jazzer on <X>Assert.java (Java asserts)
@@ -62,13 +66,15 @@ public class Main {
                                                    along the trace of every corpus entry
               --proof-mode <mode>       multi-trace: one proof over all traces after fuzzing (default)
                                         per-trace:   one proof per trace, run while the corpus is traced
+                                        prove: only this mode (default: both)
               --corpus <dir>            Replay this corpus instead of fuzzing; the outcome of every entry is written to
                                         replay-results.csv
-              --duration <s>            Fuzzing time (default: 15)
+              --duration <s>            Fuzzing time (default: 15; collect: 0 only runs the start inputs)
               --seed <n>                Jazzer seed (default: random)
               --jazzer-timeout <s>      Per-input timeout (default: libFuzzer's)
               --max-len <n>             Maximum input length in bytes (default: 4096)
-              --key-timeout <s>         Wall-clock limit per KeY proof (default: none)
+              --key-timeout <s>         Wall-clock limit per KeY proof (default: none; prove: per path, so the
+                                        multi-trace proof gets it once for every path)
               --key-memory <size>       JVM heap per KeY process (default: 8g)
               --key-jobs <n>            Parallel KeY proofs, per-trace only (default: 1)
               --stop-on-bug             Stop at the first Jazzer finding or open per-trace proof
@@ -81,7 +87,7 @@ public class Main {
             ProgramSources sources,
             Path output,
             boolean binary,
-            String startMethodName, // fuzz: null = the method with a JML contract
+            String startMethodName, // fuzz, collect, prove: null = the method with a JML contract
             String[] programArgs,
             boolean strictRetracing,
             boolean implicitExceptions,
@@ -98,10 +104,14 @@ public class Main {
             case "instrument" -> instrument(parsed);
             case "trace" -> trace(parsed);
             case "annotate" -> annotate(parsed);
-            case "fuzz" -> {
-                if (!parsed.implicitExceptions()) throw usageError("--no-implicit-exceptions is not supported for fuzz");
-                if (parsed.strictRetracing()) throw usageError("--strictRetracing is not supported for fuzz");
-                FuzzCommand.run(parsed);
+            case "fuzz", "collect", "prove" -> {
+                if (!parsed.implicitExceptions()) throw usageError("--no-implicit-exceptions is not supported for " + command);
+                if (parsed.strictRetracing()) throw usageError("--strictRetracing is not supported for " + command);
+                switch (command) {
+                    case "fuzz" -> FuzzCommand.run(parsed);
+                    case "collect" -> CollectCommand.run(parsed);
+                    default -> ProveCommand.run(parsed);
+                }
             }
             default -> throw usageError("Unknown command: " + command);
         }
@@ -130,7 +140,8 @@ public class Main {
             compile(instrumentAll(args, args.sources(), args.startMethodName(), runtimeJar), classDir, runtimeJar);
             try (URLClassLoader cl = createClassLoader(classDir, runtimeJar)) {
                 Method main = cl.loadClass(args.sources().entryClassName()).getMethod("main", String[].class);
-                byte[] trace = recordTrace(cl, args.binary(), false, () -> invoke(main, args.programArgs()));
+                byte[] trace = recordTrace(cl, args.binary(), false, Integer.MAX_VALUE,
+                        () -> invoke(main, args.programArgs()));
                 return Files.write(args.output().resolve(traceFileName(args.sources().displayName(), args.binary())),
                         trace);
             }
@@ -188,7 +199,7 @@ public class Main {
     }
 
     private static TraceArgs parseArgs(String command, String[] arguments) throws IOException {
-        boolean fuzz = command.equals("fuzz");
+        boolean fuzz = List.of("fuzz", "collect", "prove").contains(command);
         List<Path> inputs = new ArrayList<>();
         Path output = null;
         boolean binary = false;
@@ -280,13 +291,20 @@ public class Main {
 
     /**
      * Records the trace of {@code run} with the runtime loaded by {@code cl}. With {@code onEntry}, recording starts
-     * at the first entry of the start method (code that runs before, e.g. a fuzz harness, is not recorded).
+     * at the first entry of the start method (code that runs before, e.g. a fuzz harness, is not recorded). Text
+     * traces are cut off after {@code maxChars}, so a long-running loop cannot fill the memory.
      */
-    static byte[] recordTrace(ClassLoader cl, boolean binary, boolean onEntry, Action run) throws Exception {
+    static byte[] recordTrace(ClassLoader cl, boolean binary, boolean onEntry, int maxChars, Action run)
+            throws Exception {
         Class<?> trace = cl.loadClass("srctracer.Trace");
         String start = onEntry ? "trace_start_on_entry" : "trace_start";
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        StringWriter text = new StringWriter();
+        StringWriter text = new StringWriter() {
+            @Override
+            public void write(String s) {
+                if (getBuffer().length() < maxChars) super.write(s);
+            }
+        };
         if (binary) {
             trace.getMethod(start, OutputStream.class).invoke(null, bytes);
         } else {

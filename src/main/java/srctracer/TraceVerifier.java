@@ -38,7 +38,7 @@ interface TraceVerifier extends AutoCloseable {
     @Override
     void close() throws Exception;
 
-    KeY.ProofResult KEY_ERROR = new KeY.ProofResult(KeY.ProofStatus.KEY_ERROR, null, null, null);
+    KeY.ProofResult KEY_ERROR = KeY.ProofResult.of(KeY.ProofStatus.KEY_ERROR);
 
     static void print(String proof, KeY.ProofResult result) {
         System.out.println("  " + proof + ": " + switch (result.status()) {
