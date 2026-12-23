@@ -1,16 +1,17 @@
 package srctracer;
 
+import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
-import srctracer.database.FunctionDatabaseReader;
 import srctracer.printer.JmlPrinter;
-import srctracer.trace.Trace;
-import srctracer.trace.TraceElement;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import static srctracer.util.JavaParserUtil.hasJmlContract;
 import static srctracer.util.JavaParserUtil.isMainMethod;
@@ -26,6 +27,29 @@ public class KeySourceTransformer extends SourceTransformer {
 
     public KeySourceTransformer(String targetMethodName) {
         this.targetMethodName = targetMethodName;
+    }
+
+    @Override
+    public String transformToString(Path input) throws IOException {
+        String result = super.transformToString(input);
+        for (String lost : findLostJml(Files.readString(input), result)) {
+            System.err.println("Warning: this JML comment of " + input + " is missing in the source for KeY: " + lost);
+        }
+        return result;
+    }
+
+    /** JML comments of the source that were lost by parsing and printing it. */
+    static List<String> findLostJml(String source, String printed) {
+        List<String> lost = jmlComments(source);
+        jmlComments(printed).forEach(lost::remove);
+        return lost;
+    }
+
+    private static List<String> jmlComments(String source) {
+        return StaticJavaParser.parse(source).getAllComments().stream()
+                .map(c -> c.getContent().strip().replaceAll("\\s+", " "))
+                .filter(content -> content.startsWith("@"))
+                .collect(Collectors.toCollection(ArrayList::new));
     }
 
     @Override

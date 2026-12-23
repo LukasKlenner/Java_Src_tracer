@@ -1,285 +1,195 @@
-"""Data model of the mutation evaluation results.
+"""Loads the files written by run_mutation_eval.py. The columns are described in CollectCommand.java and
+ProveCommand.java."""
 
-results.csv (written by run_mutation_eval.py) only records how each fuzz command ran (start, wall-clock time, wall
-limit, exit code). Everything else is derived from the files the fuzz command leaves in its run directory:
-  replay-results.csv  index;entry;status;exception;run_ms;timestamp_ms   outcome of the concrete run per corpus entry
-                      (status ok | exception | timeout)
-  key-results.csv     entry;status;open_goals;automode_ms;nodes;timestamp_ms   KeY result per corpus entry
-                      (status closed | open | step_limit | key_timeout | key_error | not_reached | prepare_error;
-                      key-multi: traced per entry plus one line "traces" with the result of the proof over all traces)
-  traces/<entry>.trace.txt   trace of the entry (key approaches, deleted by --cleanup)
-"""
-
-import json
 import os
-import re
 from dataclasses import dataclass
-from functools import cached_property
 
-from common import (APPROACHES, BASELINE, KEY_APPROACHES, by_id, corpus_run_dir, read_csv, read_text,
-                    replay_run_dir)
+from common import ORIGINAL, read_csv, version_dir
 
-RESULT_FIELDS = ["mutant", "approach", "seed", "start", "wall_s", "wall_limit", "exit_code"]
+NO_RESULT = ("step_limit", "key_timeout", "key_error")  # proofs that are neither closed nor open
 
-PROOF_STATUSES = ("closed", "open", "step_limit", "key_timeout", "key_error")
-NO_KEY_RESULT = ("step_limit", "key_timeout", "key_error")
-MULTI_TRACE_ENTRY = "traces"  # KeyResultsWriter.ALL_TRACES
-
-# an upper-case letter, followed by a lower-case hex number for calls, catches and array dimensions
-TRACE_ELEMENT = re.compile(r"[A-Z][0-9a-f]*")
-
-
-@dataclass(frozen=True)
-class ReplayEntry:
-    index: int  # position in the replay order
-    entry: str
-    status: str
-    exception: str
-    time_s: float  # seconds since the start of the run
-
-    @property
-    def failed(self):
-        return self.status != "ok"
-
-    @property
-    def reason(self):
-        if self.status == "timeout":
-            return "timeout"
-        return "assert" if self.exception == "java.lang.AssertionError" else self.exception
-
-
-@dataclass(frozen=True)
-class KeyEntry:
-    entry: str
-    status: str
-    automode_s: float | None
-    nodes: int | None
-    time_s: float  # seconds since the start of the run
-
-    @property
-    def is_proof(self):
-        return self.status in PROOF_STATUSES
+# classes of a path by what flags it as faulty, in the order they are checked
+CRASH = "crash"  # an input of the path crashes without asserts
+ASSERT = "assert"  # an input of the path only fails with asserts
+KEY_ONLY = "key_only"  # no input fails, but KeY's proof stays open
+NO_FAULT = "no_fault"
 
 
 @dataclass
-class Run:
-    """One fuzz command run: the corpus of (mutant, seed) replayed with an approach's oracle."""
-    dir: str
-    mutant: str
-    approach: str
-    seed: str
-    start: float  # epoch seconds
+class Input:
+    name: str
+    bytes_hex: str
+    outcome: str  # ok, timeout or an exception class
+    outcome_asserts: str
+    path: str  # path id, or why the input has none
+
+
+@dataclass
+class Proof:
+    status: str  # closed, open or one of NO_RESULT
+    nodes: int | None
     wall_s: float
-    wall_limit: bool
-    exit_code: int | None
-    corpus_finding: str  # what Jazzer found while building the corpus ("" if nothing)
-    replay: list[ReplayEntry]
-    key: list[KeyEntry]
-
-    @classmethod
-    def load(cls, benchmark_dir, row):
-        mutant, approach, seed = row["mutant"], row["approach"], row["seed"]
-        run_dir = replay_run_dir(benchmark_dir, mutant, approach, seed)
-        start = float(row["start"])
-
-        def since_start(r):
-            return int(r["timestamp_ms"]) / 1000.0 - start
-
-        replay = [ReplayEntry(int(r["index"]), r["entry"], r["status"], r["exception"], since_start(r))
-                  for r in read_csv(os.path.join(run_dir, "replay-results.csv"), ";") or []]
-        key = [KeyEntry(r["entry"], r["status"],
-                        int(r["automode_ms"]) / 1000.0 if r["automode_ms"] else None,
-                        int(r["nodes"]) if r["nodes"] else None,
-                        since_start(r))
-               for r in read_csv(os.path.join(run_dir, "key-results.csv"), ";") or []]
-        done = os.path.join(corpus_run_dir(benchmark_dir, mutant, seed), "done")
-        return cls(dir=run_dir, mutant=mutant, approach=approach, seed=seed, start=start,
-                   wall_s=float(row["wall_s"]), wall_limit=row["wall_limit"] == "True",
-                   exit_code=int(row["exit_code"]) if row["exit_code"] else None,
-                   corpus_finding=read_text(done).strip() if os.path.isfile(done) else "",
-                   replay=replay, key=key)
+    automode_s: float | None  # includes z3_s
+    z3_s: float
+    z3_answer: str
+    trace_length: int  # of all traces of the proof
+    prefix_tree_nodes: int
 
     @property
-    def is_key(self):
-        return self.approach in KEY_APPROACHES
+    def strategy_s(self):
+        """Auto-mode time without z3. None if the timeout stopped the proof."""
+        return None if self.automode_s is None else self.automode_s - self.z3_s
 
     @property
-    def is_multi(self):
-        return self.approach == "key-multi"
+    def has_result(self):
+        return self.status not in NO_RESULT
 
-    # ---- concrete run ----
 
-    @property
-    def corpus_size(self):
-        return len(self.replay)
-
-    @property
-    def failed_entries(self):
-        return {r.entry for r in self.replay if r.failed}
-
-    # ---- KeY ----
+@dataclass
+class Path:
+    id: str
+    trace_length: int
+    inputs: list[Input]
+    proof: Proof | None  # the per-trace proof
 
     @property
-    def traces(self):
-        """Corpus entries that reach the method under test and were traced."""
-        if self.is_multi:
-            return [k.entry for k in self.key if k.status == "traced"]
-        return [k.entry for k in self.key if k.is_proof]
+    def key_has_result(self):
+        return self.proof is not None and self.proof.has_result
 
     @property
-    def proofs(self):
-        """per-trace: one proof per trace; key-multi: the one proof over all traces."""
-        return [k for k in self.key if k.is_proof]
+    def fault_class(self):
+        if any(i.outcome != "ok" for i in self.inputs):
+            return CRASH
+        if any(i.outcome_asserts != "ok" for i in self.inputs):
+            return ASSERT
+        if self.proof is not None and self.proof.status == "open":
+            return KEY_ONLY
+        return NO_FAULT
 
-    def count(self, status):
-        return sum(k.status == status for k in self.proofs)
 
-    @property
-    def key_found_bug(self):
-        return self.count("open") > 0
-
-    @property
-    def time_to_key_s(self):
-        """Seconds until the first proof with open goals finished, or None."""
-        return min((k.time_s for k in self.proofs if k.status == "open"), default=None)
-
-    @property
-    def key_finished_s(self):
-        """Seconds until the last proof finished, or None without proofs."""
-        return max((k.time_s for k in self.proofs), default=None)
-
-    @property
-    def time_to_verdict_s(self):
-        """Seconds until KeY's verdict on the mutant: the first open proof if there is one, otherwise the end of the
-        last proof. For key-multi both are the end of its one proof."""
-        return self.time_to_key_s if self.key_found_bug else self.key_finished_s
+@dataclass
+class Version:
+    """The original program or a mutant, after a complete evaluation."""
+    program: str
+    mutant: str
+    equivalent: bool  # labelled equivalent; also true for the original
+    operator: str
+    line: str
+    transformation: str
+    jazzer_finding: str  # assert, an exception class, timeout, ... or ""
+    inputs: list[Input]
+    paths: list[Path]
+    multi_proof: Proof | None
 
     @property
-    def key_automode_s(self):
-        return sum(k.automode_s or 0.0 for k in self.proofs)
+    def is_original(self):
+        return self.mutant == ORIGINAL
 
     @property
-    def key_nodes(self):
-        return sum(k.nodes or 0 for k in self.proofs)
-
-    def trace(self, entry):
-        """Trace elements of the entry without the end marker E, or None if the trace file is missing."""
-        path = os.path.join(self.dir, "traces", entry + ".trace.txt")
-        if not os.path.isfile(path):
-            return None
-        return tuple(e for e in TRACE_ELEMENT.findall(read_text(path)) if e != "E")
-
-    # ---- verdict ----
+    def found_by_crash(self):
+        return any(i.outcome != "ok" for i in self.inputs)
 
     @property
-    def flagged_entries(self):
-        """Corpus entries flagged as buggy: failing on the concrete run or with an open per-trace proof. None for
-        key-multi, whose one proof does not tell which input has the bug."""
-        if self.is_multi:
-            return None
-        return self.failed_entries | {k.entry for k in self.proofs if k.status == "open"}
-
-    @cached_property
-    def first_kill(self):
-        """(reason, replay index, seconds since start) of the first input that kills the mutant, or None. On the same
-        input the concrete run wins, it finds the bug without KeY. The multi-trace proof needs every trace, so its
-        index is the one of the last traced entry."""
-        order = {r.entry: r.index for r in self.replay}
-        candidates = [(r.index, 0, r.reason, r.time_s) for r in self.replay if r.failed]
-        for k in self.proofs:
-            if k.status != "open":
-                continue
-            if self.is_multi:
-                index = max((order[e] for e in self.traces if e in order), default=None)
-            else:
-                index = order.get(k.entry)
-            if index is not None:
-                candidates.append((index, 1, "key", k.time_s))
-        if not candidates:
-            return None
-        index, _, reason, t = min(candidates)
-        return reason, index, t
+    def found_by_asserts(self):
+        return self.jazzer_finding != "" or any(i.outcome_asserts != "ok" for i in self.inputs)
 
     @property
-    def status(self):
-        """killed | wall_limit | error | survived"""
-        if self.first_kill:
-            return "killed"
-        if self.wall_limit:
-            return "wall_limit"
-        if self.exit_code != 0:
-            return "error"
-        return "survived"
-
-    @property
-    def reason(self):
-        return self.first_kill[0] if self.first_kill else ""
-
-    @property
-    def killed(self):
-        return self.status == "killed"
+    def found_by_key(self):
+        """By a per-trace proof."""
+        return any(p.proof is not None and p.proof.status == "open" for p in self.paths)
 
 
 @dataclass
 class Benchmark:
-    """All runs of one benchmark program."""
     name: str
-    dir: str
-    mutants: dict[str, dict]  # rows of mutants.csv by id
-    runs: dict[tuple[str, str, str], Run]  # (mutant, approach, seed) -> run
-    parameters: dict  # run_mutation_eval.py parameters (eval_config.json)
+    versions: list[Version]  # the evaluated ones, the original first
+    mutants_not_run: int
+    failed: list[str]  # mutants whose evaluation failed
 
-    @classmethod
-    def load(cls, run_dir, name):
-        bench_dir = os.path.join(run_dir, name)
-        mutants = {r["id"]: r for r in read_csv(os.path.join(bench_dir, "mutants.csv"))}
-        runs = {}
-        for row in read_csv(os.path.join(bench_dir, "results.csv")):
-            run = Run.load(bench_dir, row)
-            runs[(run.mutant, run.approach, run.seed)] = run
-        with open(os.path.join(bench_dir, "eval_config.json"), encoding="utf-8") as f:
-            parameters = json.load(f)["parameters"]
-        return cls(name, bench_dir, mutants, runs, parameters)
+    @property
+    def original(self):
+        return [v for v in self.versions if v.is_original]
 
-    @cached_property
-    def valid(self):
-        return by_id(m for m, r in self.mutants.items() if r["status"] == "valid")
+    @property
+    def faulty_mutants(self):
+        """Mutants not labelled equivalent."""
+        return [v for v in self.versions if not v.equivalent]
 
-    @cached_property
-    def equivalent(self):
-        """Valid mutants labelled equivalent (MutantBench); empty for mutants generated with Major."""
-        return by_id(m for m in self.valid if self.mutants[m].get("equivalent") == "true")
+    @property
+    def equivalent_mutants(self):
+        return [v for v in self.versions if v.equivalent and not v.is_original]
 
-    @cached_property
-    def killable(self):
-        """Valid mutants not labelled equivalent: the denominator of the mutation score."""
-        equivalent = set(self.equivalent)
-        return [m for m in self.valid if m not in equivalent]
 
-    @cached_property
-    def approaches(self):
-        present = {a for _, a, _ in self.runs}
-        return [a for a in APPROACHES if a in present]
+# ---- loading ----
 
-    @cached_property
-    def seeds(self):
-        return sorted({s for _, _, s in self.runs}, key=lambda s: int(s) if s.isdigit() else s)
+def seconds(milliseconds):
+    return int(milliseconds) / 1000 if milliseconds else None
 
-    def run(self, mutant, approach, seed):
-        return self.runs.get((mutant, approach, seed))
 
-    def runs_of(self, approach, mutants=None, seed=None):
-        """Runs of the approach on the given mutants (default: all valid mutants), in all seeds or one."""
-        seeds = self.seeds if seed is None else [seed]
-        return [r for m in (self.valid if mutants is None else mutants) for s in seeds
-                if (r := self.run(m, approach, s))]
+def load_proofs(directory):
+    """(per-trace proofs by path, multi-trace proof or None)"""
+    per_trace = {}
+    multi_trace = None
+    for row in read_csv(os.path.join(directory, "proofs.csv")):  # a repeated proof replaces the earlier one
+        proof = Proof(status=row["status"], nodes=int(row["nodes"]) if row["nodes"] else None,
+                      wall_s=seconds(row["wall_ms"]), automode_s=seconds(row["automode_ms"]),
+                      z3_s=seconds(row["z3_ms"]), z3_answer=row["z3_answer"],
+                      trace_length=int(row["trace_length"]), prefix_tree_nodes=int(row["prefix_tree_nodes"]))
+        if row["mode"] == "multi_trace":
+            multi_trace = proof
+        else:
+            per_trace[row["path"]] = proof
+    return per_trace, multi_trace
 
-    def killed(self, approach, seed=None):
-        """Valid mutants killed by the approach in the seed (default: in any seed)."""
-        return {r.mutant for r in self.runs_of(approach, seed=seed) if r.killed}
 
-    def scores(self, approach):
-        """Mutation score (killed / killable mutants) per seed with at least one run of the approach."""
-        killable = set(self.killable)
-        return [len(self.killed(approach, s) & killable) / len(killable)
-                for s in self.seeds if self.runs_of(approach, seed=s)]
+def load_inputs(directory):
+    inputs = []
+    for row in read_csv(os.path.join(directory, "inputs.csv")):
+        inputs.append(Input(row["input"], row["bytes_hex"], row["outcome"], row["outcome_asserts"], row["path"]))
+    return inputs
+
+
+def load_paths(directory, inputs, proofs):
+    paths = []
+    for row in read_csv(os.path.join(directory, "paths.csv")):
+        path_inputs = [i for i in inputs if i.path == row["path"]]
+        paths.append(Path(row["path"], int(row["trace_length"]), path_inputs, proofs.get(row["path"])))
+    return paths
+
+
+def load_version(program, directory, mutant, mutant_row):
+    """mutant_row: line of mutants.csv, None for the original."""
+    inputs = load_inputs(directory)
+    per_trace, multi_trace = load_proofs(directory)
+    jazzer = read_csv(os.path.join(directory, "jazzer.csv"))
+    row = mutant_row or {"equivalent": "true", "operator": "", "line": "", "transformation": ""}
+    return Version(program=program, mutant=mutant, equivalent=row["equivalent"] == "true", operator=row["operator"],
+                   line=row["line"], transformation=row["transformation"],
+                   jazzer_finding=jazzer[0]["finding"] if jazzer else "", inputs=inputs,
+                   paths=load_paths(directory, inputs, per_trace), multi_proof=multi_trace)
+
+
+def load_benchmark(run_dir, name):
+    bench_dir = os.path.join(run_dir, name)
+    status = {}
+    for row in read_csv(os.path.join(bench_dir, "runs.csv")):  # a repeated evaluation replaces the earlier one
+        status[row["mutant"]] = row["status"]
+
+    mutant_rows = {ORIGINAL: None}
+    for row in read_csv(os.path.join(bench_dir, "mutants.csv")):
+        if row["status"] == "valid":
+            mutant_rows[row["id"]] = row
+
+    versions = []
+    for mutant, row in mutant_rows.items():
+        if status.get(mutant) == "ok":
+            versions.append(load_version(name, version_dir(bench_dir, mutant), mutant, row))
+    failed = [mutant for mutant in status if status[mutant] == "failed"]
+    return Benchmark(name, versions, mutants_not_run=len(mutant_rows) - len(status), failed=failed)
+
+
+# ---- traces ----
+
+def shared_prefix(proof):
+    """Share of the trace elements that a multi-trace proof saves by sharing the common beginnings."""
+    return 1 - proof.prefix_tree_nodes / proof.trace_length
