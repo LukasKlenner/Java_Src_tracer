@@ -22,6 +22,7 @@ class Input:
     outcome: str  # ok, timeout or an exception class
     outcome_asserts: str
     path: str  # path id, or why the input has none
+    found_s: float  # since the start of Jazzer; 0 for the start inputs
 
 
 @dataclass
@@ -77,6 +78,7 @@ class Version:
     line: str
     transformation: str
     jazzer_finding: str  # assert, an exception class, timeout, ... or ""
+    jazzer_finding_s: float | None  # time of Jazzer's first finding
     inputs: list[Input]
     paths: list[Path]
     multi_proof: Proof | None
@@ -97,6 +99,34 @@ class Version:
     def found_by_key(self):
         """By a per-trace proof."""
         return any(p.proof is not None and p.proof.status == "open" for p in self.paths)
+
+    def detection_s(self, oracle):
+        """Time since the start of Jazzer when the oracle (crash, asserts or key) first finds a bug, None if never.
+        For key, the time of the first input on a path with an open proof."""
+        if oracle == "crash":
+            times = [i.found_s for i in self.inputs if i.outcome != "ok"]
+        elif oracle == "asserts":
+            times = [i.found_s for i in self.inputs if i.outcome_asserts != "ok"]
+            if self.jazzer_finding and self.jazzer_finding_s is not None:
+                times.append(self.jazzer_finding_s)
+        else:
+            times = [i.found_s for p in self.paths if p.proof is not None and p.proof.status == "open"
+                     for i in p.inputs]
+        return min(times) if times else None
+
+    def key_report_s(self):
+        """Time since the start of Jazzer when the first open per-trace proof would finish if every path were proven as
+        soon as its first input is found, one proof at a time in the order the paths are found (as PerTraceVerifier
+        with one job). None if no proof is open or a proof before the first open one has no time."""
+        busy_until = 0.0
+        for path in sorted(self.paths, key=lambda p: min((i.found_s for i in p.inputs), default=0.0)):
+            if path.proof is None:
+                continue
+            start = max(busy_until, min((i.found_s for i in path.inputs), default=0.0))
+            busy_until = start + path.proof.wall_s
+            if path.proof.status == "open":
+                return busy_until
+        return None
 
 
 @dataclass
@@ -145,7 +175,8 @@ def load_proofs(directory):
 def load_inputs(directory):
     inputs = []
     for row in read_csv(os.path.join(directory, "inputs.csv")):
-        inputs.append(Input(row["input"], row["bytes_hex"], row["outcome"], row["outcome_asserts"], row["path"]))
+        inputs.append(Input(row["input"], row["bytes_hex"], row["outcome"], row["outcome_asserts"], row["path"],
+                            seconds(row["found_ms"]) or 0.0))
     return inputs
 
 
@@ -165,7 +196,8 @@ def load_version(program, directory, mutant, mutant_row):
     row = mutant_row or {"equivalent": "true", "operator": "", "line": "", "transformation": ""}
     return Version(program=program, mutant=mutant, equivalent=row["equivalent"] == "true", operator=row["operator"],
                    line=row["line"], transformation=row["transformation"],
-                   jazzer_finding=jazzer[0]["finding"] if jazzer else "", inputs=inputs,
+                   jazzer_finding=jazzer[0]["finding"] if jazzer else "",
+                   jazzer_finding_s=seconds(jazzer[0]["finding_ms"]) if jazzer else None, inputs=inputs,
                    paths=load_paths(directory, inputs, per_trace), multi_proof=multi_trace)
 
 

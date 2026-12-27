@@ -8,7 +8,7 @@ Printed and saved to the run directory:
   key_only.csv     mutants found by KeY but not by the fuzzer with asserts, with an input of each open path, to be
                    confirmed by hand
   multi_trace.csv  per version: one proof per trace compared with one proof over all traces
-  path_classes.png, multi_trace.png  see plots.py
+  path_classes, detection_time, multi_trace (.png, .pdf)  see plots.py
 
 Usage:
   python analyze_mutation_eval.py                      all evaluated programs of the latest run
@@ -148,7 +148,7 @@ def multi_trace_rows(benchmark):
         needed = proofs_until_verdict(per_trace)
         rows.append({
             "program": version.program, "mutant": version.mutant, "paths": len(per_trace),
-            "shared_prefix": shared_prefix(multi),
+            "shared_prefix": shared_prefix(multi), "trace_elements": multi.trace_length,
             "per_trace_verdict": verdict(per_trace), "multi_trace_verdict": verdict([multi]),
             # time to the verdict; with a bug, only the proofs up to the first open one count
             "per_trace_wall_s": sum(p.wall_s for p in needed), "multi_trace_wall_s": multi.wall_s,
@@ -271,8 +271,10 @@ def main():
     write_csv(os.path.join(run_dir, "paths.csv"), paths)
     write_csv(os.path.join(run_dir, "key_only.csv"), key_only)
     write_csv(os.path.join(run_dir, "multi_trace.csv"), multi_trace)
-    plots.plot_path_classes(benchmarks, os.path.join(run_dir, "path_classes.png"))
-    plots.plot_multi_trace(multi_trace, os.path.join(run_dir, "multi_trace.png"))
+    plots.plot_path_classes(benchmarks, os.path.join(run_dir, "path_classes"))
+    plots.plot_detection_time(benchmarks, os.path.join(run_dir, "detection_time"))
+    plots.plot_multi_trace(multi_trace, os.path.join(run_dir, "multi_trace"))
+    plots.plot_multi_trace_overlap(multi_trace, os.path.join(run_dir, "multi_trace_overlap"))
 
 
 if __name__ == "__main__":

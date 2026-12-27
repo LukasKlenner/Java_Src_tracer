@@ -1,7 +1,10 @@
 """Plots of the evaluation, as static images for the thesis:
-  path_classes.png  share of paths flagged as faulty by crashes, by asserts, only by KeY (analyze_mutation_eval.py)
-  multi_trace.png   speedup of one proof over all traces against one proof per trace (analyze_mutation_eval.py)
-  scaling.png       proof time over trace length (run_scaling.py)
+  path_classes      share of paths flagged as faulty by crashes, by asserts, only by KeY (analyze_mutation_eval.py)
+  detection_time    killed mutants over the time of the fuzzing campaign per oracle (analyze_mutation_eval.py)
+  multi_trace       time of one proof per trace against one proof over all traces (analyze_mutation_eval.py)
+  multi_trace_overlap  share of trace elements shared and of proof nodes saved per program (analyze_mutation_eval.py)
+  scaling           proof time over trace length (run_scaling.py)
+Each is saved as .png and .pdf.
 """
 
 import matplotlib
@@ -25,9 +28,9 @@ NEUTRAL = "#cfcfcf"
 
 CLASS_STYLES = [  # in stacking order
     (CRASH, "Crash", BLUE),
-    (ASSERT, "Additionally asserts", AQUA),
+    (ASSERT, "Runtime", AQUA),
     (KEY_ONLY, "Only KeY", ORANGE),
-    (NO_FAULT, "No fault found", NEUTRAL),
+    (NO_FAULT, "No bug", NEUTRAL),
 ]
 
 
@@ -47,52 +50,56 @@ def use_log_axis(axis):
 
 
 def save(fig, path):
-    fig.savefig(path, dpi=200, facecolor=SURFACE)
+    """path without extension"""
+    for extension in (".png", ".pdf"):
+        fig.savefig(path + extension, dpi=200, facecolor=SURFACE)
     plt.close(fig)
-    print("Saved " + path)
+    print("Saved %s.png/.pdf" % path)
 
 
 # ---- path classes ----
 
 def path_class_bars(benchmarks):
-    """(label, paths) per bar: the original, the mutants and the mutants labelled equivalent of every program."""
+    """(label, paths) per bar: the non-equivalent mutants of every program that has any, then the original programs
+    and the mutants labelled equivalent of all programs together."""
     bars = []
     for benchmark in benchmarks:
-        groups = [("original", benchmark.original), ("mutants", benchmark.faulty_mutants),
-                  ("equivalent mutants", benchmark.equivalent_mutants)]
-        for group, versions in groups:
-            paths = [p for v in versions for p in v.paths]
-            if paths:
-                bars.append((benchmark.name, "%s (n = %d)" % (group, len(paths)), paths))
+        paths = [p for v in benchmark.faulty_mutants for p in v.paths]
+        if paths:
+            bars.append(("%s mutants" % display_name(benchmark.name), paths))
+    for label, group in (("Original programs", "original"), ("Equivalent mutants", "equivalent_mutants")):
+        paths = [p for b in benchmarks for v in getattr(b, group) for p in v.paths]
+        if paths:
+            bars.append((label, paths))
     return bars
+
+
+def display_name(name):
+    return name[2:] if name.startswith("MB") else name
 
 
 def plot_path_classes(benchmarks, path):
     bars = path_class_bars(benchmarks)
-    fig, ax = plt.subplots(figsize=(8, 1.4 + 0.34 * len(bars)), layout="constrained")
-    y = 0
+    faulty = sum(1 for b in benchmarks if b.faulty_mutants)
+    fig, ax = plt.subplots(figsize=(7, 1.3 + 0.38 * len(bars)), layout="constrained")
     positions, labels = [], []
-    previous_program = None
-    for program, group, paths in bars:
-        if previous_program not in (None, program):
-            y += 0.6  # gap between programs
-        previous_program = program
+    for index, (label, paths) in enumerate(bars):
+        y = index + (0.6 if index >= faulty else 0)  # gap before the correct versions
         draw_class_bar(ax, y, paths)
         positions.append(y)
-        labels.append("%s  %s" % (program, group))
-        y += 1
+        labels.append("%s (n = %d)" % (label, len(paths)))
 
     ax.set_yticks(positions, labels)
     ax.invert_yaxis()
     ax.set_xlim(0, 1)
     ax.xaxis.set_major_formatter(PercentFormatter(1))
-    ax.set_xlabel("Share of the n distinct paths", color=TEXT_SECONDARY)
+    ax.set_xlabel("Share of the n paths", color=TEXT_SECONDARY)
     style_axes(ax, "x")
     ax.tick_params(axis="y", colors=TEXT)
 
     handles = [Patch(facecolor=color, label=name) for _, name, color in CLASS_STYLES]
     handles.append(Patch(facecolor=SURFACE, edgecolor=TEXT_SECONDARY, hatch="////", label="No KeY result"))
-    fig.legend(handles=handles, loc="outside upper left", ncols=5, frameon=False, fontsize=8, labelcolor=TEXT)
+    fig.legend(handles=handles, loc="outside upper left", ncols=3, frameon=False, fontsize=8, labelcolor=TEXT)
     save(fig, path)
 
 
@@ -109,57 +116,150 @@ def draw_class_bar(ax, y, paths):
             width = count / len(paths)
             ax.barh(y, width, left=left, height=0.72, color=color, edgecolor=SURFACE, linewidth=1.5,
                     hatch=None if has_result else "////")
-            if width >= 0.05:
+            if width >= 0.03:
                 ax.text(left + width / 2, y, str(count), ha="center", va="center", fontsize=8, color=TEXT,
                         bbox={"facecolor": SURFACE, "edgecolor": "none", "pad": 1.2, "alpha": 0.85})
             left += width
 
 
-# ---- multi-trace ----
+# ---- detection time ----
 
-def plot_multi_trace(rows, path):
-    """Per version with the same verdict (closed or open) in both modes; above 1, the multi-trace proof is faster."""
-    comparable = []
-    for r in rows:
-        if r["per_trace_verdict"] == r["multi_trace_verdict"] != "no_result":
-            comparable.append(r)
-    if not comparable:
-        print("No multi-trace plot: no version with the same verdict in both modes")
+ORACLES = [("crash", "Crash", BLUE, "-"), ("asserts", "Runtime", AQUA, "-"),
+           ("key", "KeY: path found", ORANGE, ":"), ("key_report", "KeY: proof finished", ORANGE, "--")]
+
+
+def plot_detection_time(benchmarks, path, duration_s=30, start_s=0.1):
+    """Cumulative number of non-equivalent mutants killed by each oracle since the start of the fuzzing campaign, on a
+    logarithmic time axis. The start inputs, found at 0 s, are drawn at start_s. For KeY, once when the first input of a
+    path with an open proof is found and once when that proof finishes (Version.key_report_s)."""
+    mutants = [v for b in benchmarks for v in b.faulty_mutants]
+    if not mutants:
+        print("No detection-time plot: no non-equivalent mutant")
         return
-
-    quantities = [("wall_s", "Total time"), ("automode_s", "Without start-up of KeY"),
-                  ("strategy_s", "Without start-up of KeY and z3")]
-    fig, axes = plt.subplots(len(quantities), 2, figsize=(8, 8.5), sharey=True, sharex="col", layout="constrained")
-    for (quantity, title), (ax_paths, ax_prefix) in zip(quantities, axes):
-        draw_speedups(ax_paths, comparable, "paths", quantity)
-        draw_speedups(ax_prefix, comparable, "shared_prefix", quantity)
-        ax_paths.set_title(title, loc="left", fontsize=10, color=TEXT)
-        ax_paths.set_ylabel("Per-trace / multi-trace time", color=TEXT_SECONDARY)
-    axes[0][0].set_yscale("log")
-    use_log_axis(axes[0][0].yaxis)
-    axes[-1][0].set_xlabel("Number of paths", color=TEXT_SECONDARY)
-    axes[-1][0].xaxis.set_major_locator(MaxNLocator(integer=True))
-    axes[-1][1].set_xlabel("Trace elements shared as common prefixes", color=TEXT_SECONDARY)
-    axes[-1][1].xaxis.set_major_formatter(PercentFormatter(1))
-    handles, labels = axes[0][0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside upper left", ncols=2, frameon=False, fontsize=8, labelcolor=TEXT)
+    fig, ax = plt.subplots(figsize=(6.5, 3.2), layout="constrained")
+    for oracle, name, color, style in ORACLES:
+        times = sorted(t for t in (v.key_report_s() if oracle == "key_report" else v.detection_s(oracle)
+                                   for v in mutants) if t is not None)
+        xs, ys = [start_s], [0]
+        for count, t in enumerate(times, start=1):
+            xs.append(max(t, start_s))
+            ys.append(count)
+        end_s = max([duration_s] + [v.key_report_s() or 0 for v in mutants])
+        xs.append(end_s)
+        ys.append(len(times))
+        ax.step(xs, ys, where="post", color=color, linestyle=style, linewidth=2, label="%s (%d)" % (name, len(times)))
+    ax.axhline(len(mutants), color=TEXT_SECONDARY, linewidth=1, linestyle=":")
+    end_s = max([duration_s] + [v.key_report_s() or 0 for v in mutants])
+    ax.text(end_s, len(mutants), "all %d mutants" % len(mutants), ha="right", va="bottom", fontsize=8,
+            color=TEXT_SECONDARY)
+    ax.axvline(duration_s, color=TEXT_SECONDARY, linewidth=1, linestyle=":")
+    ax.text(duration_s, 1, " end of the\n campaign", ha="left", va="bottom", fontsize=8, color=TEXT_SECONDARY)
+    ax.set_xscale("log")
+    ax.set_xlim(start_s, end_s * 1.2)
+    ticks = [start_s] + [t for t in (0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000) if t < end_s]
+    ax.set_xticks(ticks, ["Start\ninputs"] + ["%g" % t for t in ticks[1:]])
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_ylim(0, len(mutants) + 2)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.set_xlabel("Time since the start of the fuzzing campaign (s)", color=TEXT_SECONDARY)
+    ax.set_ylabel("Killed mutants", color=TEXT_SECONDARY)
+    style_axes(ax, "both")
+    fig.legend(loc="outside upper left", ncols=4, frameon=False, fontsize=8, labelcolor=TEXT)
     save(fig, path)
 
 
-def draw_speedups(ax, rows, x, quantity):
-    for result, name, color, marker in (("closed", "No bug: all proofs", BLUE, "o"),
-                                        ("open", "Bug: until the first open proof", ORANGE, "s")):
-        positions, ratios = [], []
-        for r in rows:
-            per_trace, multi_trace = r["per_trace_" + quantity], r["multi_trace_" + quantity]
-            # the auto-mode time is unknown if a proof before the first open one timed out
-            if r["multi_trace_verdict"] == result and per_trace is not None and multi_trace:
-                positions.append(r[x])
-                ratios.append(per_trace / multi_trace)
-        ax.scatter(positions, ratios, s=36, color=color, marker=marker, edgecolor=SURFACE,
-                   linewidth=0.8, label=name)
-    ax.axhline(1, color=TEXT_SECONDARY, linewidth=1)
-    style_axes(ax, "both")
+# ---- multi-trace ----
+
+def plot_multi_trace(rows, path):
+    """For the versions whose proofs are all closed in both modes: total time of both modes split into the start-up
+    of KeY, the proof search and z3 (left), and the time of every version over its number of paths (right)."""
+    closed = [r for r in rows if r["per_trace_verdict"] == r["multi_trace_verdict"] == "closed"
+              and r["per_trace_automode_s"] is not None and r["multi_trace_automode_s"] is not None]
+    if not closed:
+        print("No multi-trace plot: no version whose proofs are closed in both modes")
+        return
+
+    fig, (ax_total, ax_paths) = plt.subplots(1, 2, figsize=(9, 3.6), width_ratios=(1, 1.6), layout="constrained")
+    parts = [("Start of KeY and loading", NEUTRAL, lambda r, m: r[m + "_wall_s"] - r[m + "_automode_s"]),
+             ("Proof search", BLUE, lambda r, m: r[m + "_strategy_s"]),
+             ("z3", AQUA, lambda r, m: r[m + "_automode_s"] - r[m + "_strategy_s"])]
+    modes = [("per_trace", "One proof\nper path", ORANGE, "s"), ("multi_trace", "One proof\nfor all paths", BLUE, "o")]
+    for x, (mode, *_) in enumerate(modes):
+        bottom = 0
+        for name, color, part in parts:
+            minutes = sum(part(r, mode) for r in closed) / 60
+            if minutes < 0.05:
+                continue
+            ax_total.bar(x, minutes, bottom=bottom, width=0.6, color=color, edgecolor=SURFACE, linewidth=1,
+                         label=name if name not in ax_total.get_legend_handles_labels()[1] else None)
+            bottom += minutes
+        ax_total.text(x, bottom, "%.0f min" % bottom, ha="center", va="bottom", fontsize=9, color=TEXT)
+    ax_total.set_xticks(range(len(modes)), [label for _, label, *_ in modes])
+    ax_total.set_ylabel("Total time of %d versions (min)" % len(closed), color=TEXT_SECONDARY)
+    ax_total.set_title("Total time", loc="left", fontsize=10, color=TEXT)
+    style_axes(ax_total, "y")
+    ax_total.tick_params(axis="x", colors=TEXT)
+
+    for mode, label, color, marker in modes:
+        ax_paths.scatter([r["paths"] for r in closed], [r[mode + "_wall_s"] / 60 for r in closed], s=32, color=color,
+                         marker=marker, edgecolor=SURFACE, linewidth=0.6, label=label.replace("\n", " "))
+    ax_paths.set_xlabel("Number of paths (= traces) of the program version", color=TEXT_SECONDARY)
+    ax_paths.set_ylabel("Time (min)", color=TEXT_SECONDARY)
+    ax_paths.set_ylim(bottom=0)
+    ax_paths.xaxis.set_major_locator(MaxNLocator(integer=True))
+    ax_paths.set_title("Time per program version", loc="left", fontsize=10, color=TEXT)
+    style_axes(ax_paths, "both")
+
+    handles, labels = ax_total.get_legend_handles_labels()
+    more_handles, more_labels = ax_paths.get_legend_handles_labels()
+    fig.legend(handles + more_handles, labels + more_labels, loc="outside upper left",
+               ncols=5, frameon=False, fontsize=8, labelcolor=TEXT)
+    save(fig, path)
+
+
+def plot_multi_trace_overlap(rows, path):
+    """Per program, for its versions whose proofs are all closed in both modes: share of the trace elements that the
+    prefix tree of the multi-trace proofs saves, next to the share of the proof nodes and of the auto-mode time (without
+    the start-up of KeY) they save compared to the per-trace proofs. All are summed over the versions; the first two
+    bars would be equal if the proof nodes were proportional to the retraced trace elements."""
+    closed = [r for r in rows if r["per_trace_verdict"] == r["multi_trace_verdict"] == "closed"
+              and r["per_trace_nodes"] and r["multi_trace_nodes"] and r["trace_elements"]
+              and r["per_trace_automode_s"] and r["multi_trace_automode_s"]]
+    if not closed:
+        print("No overlap plot: no version whose proofs are closed in both modes")
+        return
+    bars = []
+    for program in sorted({r["program"] for r in closed}):
+        mine = [r for r in closed if r["program"] == program]
+        elements = sum(r["trace_elements"] for r in mine)
+        shared = sum(r["trace_elements"] * r["shared_prefix"] for r in mine)
+        per_trace, multi_trace = sum(r["per_trace_nodes"] for r in mine), sum(r["multi_trace_nodes"] for r in mine)
+        per_trace_s = sum(r["per_trace_automode_s"] for r in mine)
+        multi_trace_s = sum(r["multi_trace_automode_s"] for r in mine)
+        bars.append(("%s (%d)" % (display_name(program), len(mine)), shared / elements, 1 - multi_trace / per_trace,
+                     1 - multi_trace_s / per_trace_s))
+    bars.sort(key=lambda bar: bar[1] - bar[2], reverse=True)
+
+    fig, ax = plt.subplots(figsize=(6.5, 1.3 + 0.6 * len(bars)), layout="constrained")
+    height = 0.27
+    for index, (label, shared, saved, saved_time) in enumerate(bars):
+        for offset, value, color, name in ((-height, shared, NEUTRAL, "Trace elements shared by the prefix tree"),
+                                          (0, saved, BLUE, "Proof nodes saved by the multi-trace proof"),
+                                          (height, saved_time, AQUA,
+                                           "Proof search time saved by the multi-trace proof")):
+            ax.barh(index + offset, value, height=height, color=color, label=name if index == 0 else None)
+            ax.text(max(value, 0) + 0.01, index + offset, "%.0f %%" % (round(100 * value) + 0.0), va="center", fontsize=7,
+                    color=TEXT_SECONDARY)
+    ax.set_yticks(range(len(bars)), [bar[0] for bar in bars])
+    ax.invert_yaxis()
+    ax.axvline(0, color=TEXT_SECONDARY, linewidth=1)
+    ax.xaxis.set_major_formatter(PercentFormatter(1))
+    ax.set_xlim(min(0, min(min(bar[1:]) for bar in bars)) - 0.02, min(1, max(max(bar[1:]) for bar in bars) + 0.12))
+    ax.set_xlabel("Share of all versions of the program (number of versions in parentheses)", color=TEXT_SECONDARY)
+    style_axes(ax, "x")
+    ax.tick_params(axis="y", colors=TEXT)
+    fig.legend(loc="outside upper left", ncols=1, frameon=False, fontsize=8, labelcolor=TEXT)
+    save(fig, path)
 
 
 # ---- scaling ----

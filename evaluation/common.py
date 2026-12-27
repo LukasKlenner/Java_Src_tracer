@@ -95,11 +95,13 @@ def read_csv(path):
 
 
 def write_csv(path, rows):
-    """Writes dicts with the same keys; floats with 3 decimals, None as empty."""
+    """Writes dicts; the columns are all their keys in order of appearance, a missing key or None is empty, floats
+    have 3 decimals."""
     if not rows:
         return
+    fieldnames = list(dict.fromkeys(key for row in rows for key in row))
     with open(path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
             cells = {}

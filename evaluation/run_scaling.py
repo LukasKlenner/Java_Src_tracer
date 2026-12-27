@@ -8,7 +8,7 @@ Written to mutation-out/scaling_<timestamp>/:
   eval_config.json                   parameters and versions of the tools
   <Program>/n<length>/               start-inputs/ and the files of the collect and prove commands
   scaling.csv                        one line per proof
-  scaling.png                        see plots.py
+  scaling.png, scaling.pdf           see plots.py
 
 Usage:
   python run_scaling.py
@@ -118,7 +118,7 @@ def main():
     if not rows:
         sys.exit("No proofs")
     write_csv(os.path.join(out_dir, "scaling.csv"), rows)
-    plots.plot_scaling(rows, os.path.join(out_dir, "scaling.png"))
+    plots.plot_scaling(rows, os.path.join(out_dir, "scaling"))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ Evaluate MutantBench benchmarks: the original program and every valid mutant (se
 For each of these program versions:
   collect  one Jazzer run on <Name>Assert.java from the start inputs of the benchmark (fuzzing.json), which continues
            after findings; every input is run without and with asserts and traced; equal traces are one path
-  prove    one KeY proof per path, then one multi-trace proof over the same trace files
+  prove    one KeY proof per path (all in one KeY process), then one multi-trace proof over the same trace files
 
 Written to mutation-out/mutation_<timestamp>/<Name>/:
   eval_config.json  parameters, and for every start of this script the versions of the tools
