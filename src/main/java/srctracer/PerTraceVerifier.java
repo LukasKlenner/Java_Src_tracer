@@ -60,7 +60,7 @@ final class PerTraceVerifier implements TraceVerifier {
         KeY.ProofResult result;
         try {
             if (stopped) return;
-            key.runKey(options.keyTimeout());
+            key.run(options.keyTimeout());
             result = key.readProofResult();
         } catch (Exception e) {
             if (!stopped) System.out.println("  Could not run KeY for " + entry + ": " + e);

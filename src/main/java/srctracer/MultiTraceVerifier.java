@@ -46,7 +46,7 @@ final class MultiTraceVerifier implements TraceVerifier {
         obligation.create(keyDir, tracesDir());
         KeY key = new KeY(keyDir.resolve("proof.key"), options.keyMemory());
         try {
-            key.runKey(options.keyTimeout());
+            key.run(options.keyTimeout());
             result = key.readProofResult();
         } catch (Exception e) {
             System.out.println("  Could not run KeY: " + e);

@@ -60,18 +60,10 @@ public class KeYRetracingTest {
 
         KeY key = retrace(testName, testDir, inputFile, tempDir);
 
-        boolean proofClosed;
-
-        try {
-            proofClosed = key.isProofClosed();
-        } catch (Exception e) {
-            e.printStackTrace();
-            proofClosed = false;
-        }
-
-        if (!proofClosed) {
+        KeY.ProofResult result = key.readProofResult();
+        if (result.status() != KeY.ProofStatus.CLOSED) {
             preserveArtifacts(testName, tempDir);
-            fail("At least one goal is not closed.");
+            fail("The proof is not closed: " + result);
         }
 
     }
@@ -124,7 +116,7 @@ public class KeYRetracingTest {
         }
 
         KeY key = new KeY(outputDir.resolve("proof.key"));
-        key.runKey();
+        key.run(null);
         return key;
     }
 

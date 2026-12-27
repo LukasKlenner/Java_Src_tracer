@@ -36,10 +36,16 @@ dependencies {
 tasks.named("run") {
     dependsOn(":runtime:jar")
     dependsOn(":runtime-binary:jar")
+    dependsOn(":key-prover:installDist") // srctracer.tools.KeY
+}
+
+tasks.named("installDist") {
+    dependsOn(":key-prover:installDist") // srctracer.tools.KeY
 }
 
 tasks.test {
     useJUnitPlatform()
     dependsOn(":runtime:jar")
     dependsOn(":runtime-binary:jar")
+    dependsOn(":key-prover:installDist") // KeYRetracingTest
 }

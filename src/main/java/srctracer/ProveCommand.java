@@ -18,13 +18,23 @@ import java.util.regex.Pattern;
  * (or only one of the two, --proof-mode). One proof runs at a time, and an open proof does not stop the others. It
  * runs in its own JVM, so endless loops left over from collect cannot slow the proofs down.
  * <p>
+ * The proofs per path all run one after another in one KeY process ({@link KeY#KeY(List, String, Path)}), so only the
+ * first one pays the start and warm-up of the JVM, as the multi-trace proof does. The time of the process that is not
+ * spent in a proof (JVM start) counts to the startup of the first proof, so the wall times add up to the time of the
+ * process. A proof that exceeds --key-timeout has the wall time of the limit.
+ * <p>
+ * In both modes, KeY applies --key-timeout to loading and auto mode of a proof, not to the start of its JVM (see
+ * {@link KeY}).
+ * <p>
  * proofs.csv gets one line per proof. If the command is started again, the proofs listed there are skipped, except
  * those with key_error (e.g. KeY was killed by an interrupt); their last line counts.
  * <ul>
  * <li>{@code mode}: per_trace or multi_trace; {@code path}: the path, or "all" for multi_trace
  * <li>{@code status}: closed, open (a finding) or no result: step_limit, key_timeout, key_error
- * <li>{@code wall_ms} = {@code startup_ms} (JVM start, loading, saving) + {@code automode_ms}, which includes
- *     {@code z3_ms}. After a timeout, automode_ms and startup_ms are empty and z3_ms lacks an unfinished z3 run
+ * <li>{@code wall_ms} = {@code startup_ms} (loading and saving, and the JVM start for multi_trace and the first per_trace
+ *     proof) + {@code automode_ms}, which includes
+ *     {@code z3_ms}. After a timeout, automode_ms and startup_ms are empty, and so is z3_ms if the KeY process had
+ *     to be killed
  * <li>{@code z3_answer}: z3's answer on the goal KeY stopped at: sat, unknown, timeout or error
  * <li>{@code paths}, {@code trace_length}, {@code prefix_tree_nodes}: number of traces of the proof, the sum of their
  *     lengths and the size of their prefix tree
@@ -69,9 +79,7 @@ final class ProveCommand {
         try (CsvFile csv = CsvFile.append(proofsCsv, "mode", "path", "status", "open_goals", "nodes", "wall_ms",
                 "startup_ms", "automode_ms", "z3_ms", "z3_answer", "paths", "trace_length", "prefix_tree_nodes")) {
             if (options.multiTrace() == null || !options.multiTrace()) {
-                for (String path : paths) {
-                    prove(PER_TRACE, path, List.of(path), csv);
-                }
+                provePerTrace(csv);
             }
             if ((options.multiTrace() == null || options.multiTrace()) && !paths.isEmpty()) {
                 prove(MULTI_TRACE, ALL_PATHS, paths, csv);
@@ -80,8 +88,8 @@ final class ProveCommand {
     }
 
     /**
-     * Runs one proof over the traces of {@code provenPaths}. Its time limit (--key-timeout) and its limit of rule
-     * applications grow with the number of paths, so both modes have the same budget per path.
+     * Runs the multi-trace proof over the traces of {@code provenPaths}. Its time limit (--key-timeout) and its limit
+     * of rule applications grow with the number of paths, so both modes have the same budget per path.
      */
     private void prove(String mode, String name, List<String> provenPaths, CsvFile csv) throws Exception {
         if (finishedProofs.contains(mode + " " + name)) return;
@@ -105,7 +113,7 @@ final class ProveCommand {
             program.createProofObligation(dir, tracesDir);
             multiplyStepLimit(dir.resolve("proof.key"), provenPaths.size());
             start = System.currentTimeMillis();
-            key.runKey(timeout);
+            key.run(timeout);
             result = key.readProofResult();
         } catch (Exception e) {
             System.out.println("  Could not run KeY: " + e);
@@ -119,9 +127,68 @@ final class ProveCommand {
             traceLength += trace.size();
         }
         csv.write(mode, name, result.status().name().toLowerCase(), result.openGoals(), result.nodes(), wallMillis,
-                automode == null ? null : wallMillis - automode, automode, key.readZ3Millis(), z3Answer(result.smt()),
+                automode == null ? null : wallMillis - automode, automode, result.z3Millis(), z3Answer(result.smt()),
                 provenPaths.size(), traceLength, TraceElements.prefixTreeNodes(traces));
         TraceVerifier.print(mode + " " + name, result);
+    }
+
+    /** The per-trace proofs of all paths without a result, in one KeY process. */
+    private void provePerTrace(CsvFile csv) throws Exception {
+        List<String> batchPaths = new ArrayList<>();
+        List<Path> proofFiles = new ArrayList<>();
+        List<Integer> traceLengths = new ArrayList<>();
+        for (String path : paths) {
+            if (finishedProofs.contains(PER_TRACE + " " + path)) continue;
+            Path dir = output.resolve("proofs").resolve(PER_TRACE + "-" + path);
+            Main.deleteRecursive(dir); // left by an interrupted proof
+            Path tracesDir = Files.createDirectories(dir.resolve(CollectCommand.TRACES_DIR));
+            String fileName = Main.traceFileName(path, false);
+            Path trace = output.resolve(CollectCommand.TRACES_DIR).resolve(fileName);
+            Files.copy(trace, tracesDir.resolve(fileName));
+            program.createProofObligation(dir, tracesDir);
+            batchPaths.add(path);
+            proofFiles.add(dir.resolve("proof.key"));
+            traceLengths.add(TraceElements.split(Files.readString(trace)).size());
+        }
+        if (batchPaths.isEmpty()) return;
+
+        KeY key = new KeY(proofFiles, options.keyMemory(), output.resolve("proofs").resolve(PER_TRACE + ".log"));
+        long start = System.currentTimeMillis();
+        try {
+            key.run(options.keyTimeout());
+        } catch (Exception e) {
+            System.out.println("  Could not run KeY: " + e);
+        }
+        long processMillis = System.currentTimeMillis() - start;
+
+        List<KeY.ProofResult> results = new ArrayList<>();
+        List<Long> wallMillis = new ArrayList<>();
+        long inProofs = 0;
+        for (Path file : proofFiles) {
+            KeY.ProofResult result = key.readProofResult(file);
+            Long load = result.loadMillis();
+            Long wall = null;
+            if (result.status() == KeY.ProofStatus.KEY_TIMEOUT) {
+                wall = options.keyTimeout() == null ? null : options.keyTimeout() * 1000L;
+            } else if (load != null && result.automodeMillis() != null) {
+                wall = load + result.automodeMillis();
+            }
+            results.add(result);
+            wallMillis.add(wall);
+            if (wall != null) inProofs += wall;
+        }
+        if (wallMillis.get(0) != null) wallMillis.set(0, wallMillis.get(0) + Math.max(0, processMillis - inProofs));
+
+        for (int i = 0; i < batchPaths.size(); i++) {
+            KeY.ProofResult result = results.get(i);
+            Long wall = wallMillis.get(i);
+            Long automode = result.automodeMillis();
+            csv.write(PER_TRACE, batchPaths.get(i), result.status().name().toLowerCase(), result.openGoals(),
+                    result.nodes(), wall, wall == null || automode == null ? null : wall - automode, automode,
+                    result.z3Millis(), z3Answer(result.smt()), 1, traceLengths.get(i),
+                    traceLengths.get(i));
+            TraceVerifier.print(PER_TRACE + " " + batchPaths.get(i), result);
+        }
     }
 
     private static void multiplyStepLimit(Path proofFile, int factor) throws IOException {

@@ -66,15 +66,17 @@ public class Main {
                                                    along the trace of every corpus entry
               --proof-mode <mode>       multi-trace: one proof over all traces after fuzzing (default)
                                         per-trace:   one proof per trace, run while the corpus is traced
-                                        prove: only this mode (default: both)
+                                        prove: only this mode (default: both; per-trace runs all proofs in one KeY
+                                        process)
               --corpus <dir>            Replay this corpus instead of fuzzing; the outcome of every entry is written to
                                         replay-results.csv
               --duration <s>            Fuzzing time (default: 15; collect: 0 only runs the start inputs)
               --seed <n>                Jazzer seed (default: random)
               --jazzer-timeout <s>      Per-input timeout (default: libFuzzer's)
               --max-len <n>             Maximum input length in bytes (default: 4096)
-              --key-timeout <s>         Wall-clock limit per KeY proof (default: none; prove: per path, so the
-                                        multi-trace proof gets it once for every path)
+              --key-timeout <s>         Limit per KeY proof for loading and automode, without the start of KeY's
+                                        JVM (default: none; prove: per path, so the multi-trace proof gets it once
+                                        for every path)
               --key-memory <size>       JVM heap per KeY process (default: 8g)
               --key-jobs <n>            Parallel KeY proofs, per-trace only (default: 1)
               --stop-on-bug             Stop at the first Jazzer finding or open per-trace proof

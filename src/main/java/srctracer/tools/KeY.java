@@ -1,7 +1,6 @@
 package srctracer.tools;
 
-import java.nio.charset.StandardCharsets;
-import java.nio.file.DirectoryStream;
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -15,21 +14,62 @@ import java.util.regex.Pattern;
 import static srctracer.tools.ToolsUtils.destroyProcessTree;
 import static srctracer.tools.ToolsUtils.findProjectRoot;
 
+/**
+ * Runs KeY on one or more problem files (proof.key) in a separate java process: KeyProver of the key-prover module, with
+ * its runtime classpath from {@code ./gradlew :key-prover:installDist}. KeY is not on the classpath of the tracer,
+ * because the KeY JAR bundles a JavaParser fork that clashes with the JavaParser of the tracer. KeyProver proves the
+ * files one after another (as {@code key --auto}, plus z3 on every goal the strategy is stuck on) and writes
+ * statistics.csv next to each file, which {@link #readProofResult(Path)} reads.
+ * <p>
+ * The time limit of a proof is applied inside KeY to loading and auto mode, so it does not include the start of the
+ * JVM. The process is only killed (with its z3) if it exceeds the limits of all its proofs plus
+ * {@link #STARTUP_SECONDS}, by {@link #destroy()}, or when this JVM terminates.
+ */
 public class KeY {
 
-    private static final String KEY_DIR = "tools/key";
+    private static final String KEY_PROVER_LIB = "key-prover/build/install/key-prover/lib";
 
-    private final Path keYProofFile;
+    /** z3 limit per goal. */
+    private static final int Z3_TIMEOUT_MILLIS = 15_000;
+
+    /** Extra time of a process for starting the JVM, saving and the overshoot of the limits inside KeY. */
+    private static final int STARTUP_SECONDS = 120;
+
+    private static final String STATISTICS_FILE = "statistics.csv";
+
+    private static final String AUTOMODE_TIME = "Automode time";
+
+    private final List<Path> proofFiles;
 
     private final String keyMemory;
 
-    public KeY(Path keYProofFile, String keyMemory) {
-        this.keYProofFile = keYProofFile;
-        this.keyMemory = keyMemory;
+    private final Path log;
+
+    private Process process;
+
+    private boolean destroyed = false;
+
+    private boolean killed = false;
+
+    /** One proof; the output of KeY goes to key.log next to the file. */
+    public KeY(Path proofFile, String keyMemory) {
+        this(List.of(proofFile), keyMemory, proofFile.resolveSibling("key.log"));
     }
 
-    public KeY(Path keYProofFile) {
-        this(keYProofFile, null);
+    public KeY(Path proofFile) {
+        this(proofFile, null);
+    }
+
+    /**
+     * Several proofs in one process, so only the first proof pays the start and warm-up of the JVM.
+     *
+     * @param keyMemory heap of the process (-Xmx), or {@code null} for the default of the JVM
+     * @param log       file for the output of KeY
+     */
+    public KeY(List<Path> proofFiles, String keyMemory, Path log) {
+        this.proofFiles = List.copyOf(proofFiles);
+        this.keyMemory = keyMemory;
+        this.log = log;
     }
 
     /**
@@ -40,16 +80,21 @@ public class KeY {
     public enum ProofStatus { CLOSED, OPEN, STEP_LIMIT, KEY_ERROR, KEY_TIMEOUT }
 
     /**
-     * @param openGoals      number of open goals, or {@code null} if KeY produced no statistics
-     * @param automodeMillis KeY automode time, or {@code null} if not reported
-     * @param nodes          number of proof nodes, or {@code null} if not reported
-     * @param smt            outcomes of the SMT runs that did not close their goal, or {@code null} if not reported
+     * Without statistics (KEY_ERROR; KEY_TIMEOUT has at most the two times), the other fields are {@code null}.
+     *
+     * @param openGoals      number of open goals
+     * @param automodeMillis KeY automode time
+     * @param nodes          number of proof nodes
+     * @param smt            outcomes of the z3 runs that did not close their goal
+     * @param loadMillis     time KeY needed to load the problem file
+     * @param z3Millis       time spent in z3, summed over all goals (closed or not); part of the automode time
      */
-    public record ProofResult(ProofStatus status, Integer openGoals, Long automodeMillis, Long nodes, SmtOutcomes smt) {
+    public record ProofResult(ProofStatus status, Integer openGoals, Long automodeMillis, Long nodes, SmtOutcomes smt,
+                              Long loadMillis, Long z3Millis) {
 
         /** A result without statistics. */
         public static ProofResult of(ProofStatus status) {
-            return new ProofResult(status, null, null, null, null);
+            return new ProofResult(status, null, null, null, null, null, null);
         }
     }
 
@@ -62,36 +107,37 @@ public class KeY {
 
     private static final Pattern MAX_APPLICATIONS_SETTING = Pattern.compile("\"MaximumNumberOfAutomaticApplications\"\\s*:\\s*(\\d+)");
 
-    /** Line of the statistics CSV, e.g. "SMT timeout;1"; missing in KeY versions that do not report the outcomes. */
+    /** Line of statistics.csv, e.g. "SMT timeout;1". */
     private static final Pattern SMT_OUTCOME = Pattern.compile("SMT (counterexample|unknown|timeout|error);(\\d+)");
 
-    /** Line of key.log for every finished z3 run. */
-    private static final Pattern SMT_RUN = Pattern.compile("Finished run on goal \\d+ in (\\d+)ms");
-
-    private boolean timedOut = false;
-
-    private Process process;
-
-    private boolean destroyed = false;
-
-    public void runKey() throws Exception {
-        runKey(null);
-    }
-
     /**
-     * Runs KeY on the proof file. If {@code timeoutSeconds} is non-null and KeY does not finish in time,
-     * the process is killed and {@link #readProofResult()} reports {@link ProofStatus#KEY_TIMEOUT}.
+     * Proves the files. A proof that exceeds {@code timeoutSeconds} (if non-null) is reported as
+     * {@link ProofStatus#KEY_TIMEOUT}. If the process is killed (see the class comment), a single proof is reported
+     * as {@link ProofStatus#KEY_TIMEOUT} and the proofs of several files without results as
+     * {@link ProofStatus#KEY_ERROR}.
      */
-    public void runKey(Integer timeoutSeconds) throws Exception {
-        Path workingDir = keYProofFile.getParent();
-        Path keyLog = workingDir.resolve("key.log");
+    public void run(Integer timeoutSeconds) throws Exception {
+        for (Path file : proofFiles) {
+            Files.deleteIfExists(file.resolveSibling(STATISTICS_FILE)); // of an earlier run
+        }
+        List<String> command = new ArrayList<>();
+        command.add("java");
+        if (keyMemory != null) command.add("-Xmx" + keyMemory);
+        command.add("-cp");
+        command.add(resolveKeyProverLib().toAbsolutePath() + File.separator + "*");
+        command.add("srctracer.keyprover.KeyProver");
+        command.add(String.valueOf(Z3_TIMEOUT_MILLIS));
+        command.add(String.valueOf(timeoutSeconds == null ? -1 : timeoutSeconds));
+        for (Path file : proofFiles) {
+            command.add(file.toAbsolutePath().toString());
+        }
+        System.out.println(proofFiles.size() == 1
+                ? "Running KeY for " + proofFiles.get(0).toAbsolutePath().getParent().getFileName() + " ... "
+                : "Running KeY for " + proofFiles.size() + " proofs in one process ... ");
 
-
-        System.out.println("Running KeY for " + workingDir.getFileName() + " ... ");
-
-        ProcessBuilder pb = new ProcessBuilder(buildKeYCommand());
-        pb.directory(workingDir.toFile());
-        pb.redirectOutput(keyLog.toFile());
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(log.toAbsolutePath().getParent().toFile());
+        pb.redirectOutput(log.toFile());
         pb.redirectErrorStream(true);
         // kills KeY if this JVM is terminated (e.g. Ctrl+C); throws if it already is, so no further KeY is started
         Thread shutdownHook = new Thread(this::destroy);
@@ -103,17 +149,17 @@ public class KeY {
                 process = pb.start();
                 this.process = process;
             }
-
-            if (timeoutSeconds != null && !process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                timedOut = true;
-                destroyProcessTree(process);
-                process.waitFor();
-                System.out.println("  KeY timed out after " + timeoutSeconds + "s (log: " + keyLog + ")");
-                return;
+            if (timeoutSeconds != null) {
+                long limit = (long) timeoutSeconds * proofFiles.size() + STARTUP_SECONDS;
+                if (!process.waitFor(limit, TimeUnit.SECONDS)) {
+                    killed = true;
+                    destroyProcessTree(process);
+                    process.waitFor();
+                    System.out.println("  KeY killed after " + limit + "s (log: " + log + ")");
+                    return;
+                }
             }
-            int exitCode = process.waitFor();
-
-            System.out.println("  KeY exited with code " + exitCode + " (log: " + keyLog + ")");
+            System.out.println("  KeY exited with code " + process.waitFor() + " (log: " + log + ")");
         } finally {
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
@@ -124,138 +170,87 @@ public class KeY {
     }
 
     /**
-     * Kills the KeY process and its z3 (also if called from another thread before {@link #runKey(Integer)} started it),
-     * so {@link #runKey(Integer)} returns. The proof result is meaningless afterwards.
+     * Kills the KeY process and its z3 (also if called from another thread before {@link #run(Integer)} started it),
+     * so {@link #run(Integer)} returns. The proof results are meaningless afterwards.
      */
     public synchronized void destroy() {
         destroyed = true;
         if (process != null) destroyProcessTree(process);
     }
 
-    public boolean isProofClosed() throws Exception {
-        Path csvFile = findStatisticsCsv();
-
-        if (csvFile == null) {
-            throw new IllegalStateException("No KeY result CSV found in " + keYProofFile.getParent());
-        }
-
-        Integer openGoals = parseStatistics(csvFile).openGoals();
-        if (openGoals == null) {
-            throw new IllegalStateException("no 'open goals' entry in " + csvFile);
-        }
-        return openGoals == 0;
-    }
-
-    /**
-     * Like {@link #isProofClosed()}, but never throws for a missing or malformed statistics file;
-     * such cases are reported as {@link ProofStatus#KEY_ERROR}.
-     */
+    /** The result of the only proof of this instance. */
     public ProofResult readProofResult() throws Exception {
-        if (timedOut) {
-            return ProofResult.of(ProofStatus.KEY_TIMEOUT);
-        }
-        Path csvFile = findStatisticsCsv();
-        if (csvFile == null) {
-            return ProofResult.of(ProofStatus.KEY_ERROR);
-        }
-        ProofResult result = parseStatistics(csvFile);
-        Long maxApplications = readMaxAutomaticApplications();
-        if (result.status() == ProofStatus.OPEN && result.nodes() != null
-                && maxApplications != null && result.nodes() >= maxApplications) {
-            return new ProofResult(ProofStatus.STEP_LIMIT, result.openGoals(), result.automodeMillis(), result.nodes(),
-                    result.smt());
-        }
-        return result;
+        if (proofFiles.size() != 1) throw new IllegalStateException("not a single proof");
+        return readProofResult(proofFiles.get(0));
     }
 
-    /**
-     * Time spent in z3 according to key.log, summed over all goals z3 finished (closed or not). It is part of the
-     * automode time. If KeY was killed by the timeout, the z3 run that was still going is missing.
-     */
-    public long readZ3Millis() throws Exception {
-        Path keyLog = keYProofFile.resolveSibling("key.log");
-        if (!Files.exists(keyLog)) return 0;
-        long millis = 0;
-        Matcher run = SMT_RUN.matcher(Files.readString(keyLog, StandardCharsets.ISO_8859_1));
-        while (run.find()) {
-            millis += Long.parseLong(run.group(1));
+    /** The result of the proof of {@code proofFile} (one of the files of this instance), from its statistics.csv. */
+    public ProofResult readProofResult(Path proofFile) throws Exception {
+        Path csvFile = proofFile.resolveSibling(STATISTICS_FILE);
+        if (!Files.exists(csvFile)) {
+            return ProofResult.of(killed && proofFiles.size() == 1 ? ProofStatus.KEY_TIMEOUT : ProofStatus.KEY_ERROR);
         }
-        return millis;
-    }
-
-    private Long readMaxAutomaticApplications() throws Exception {
-        Matcher m = MAX_APPLICATIONS_SETTING.matcher(Files.readString(keYProofFile));
-        return m.find() ? Long.parseLong(m.group(1)) : null;
-    }
-
-    private Path findStatisticsCsv() throws Exception {
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(keYProofFile.getParent(), "*.csv")) {
-            for (Path entry : stream) {
-                if (entry.getFileName().toString().endsWith("functions.csv")) {
-                    continue;
-                }
-                return entry;
-            }
-        }
-        return null;
-    }
-
-    private static ProofResult parseStatistics(Path csvFile) throws Exception {
-        Integer openGoals = null;
-        Long automodeMillis = null;
-        Long nodes = null;
+        Map<String, String> values = new HashMap<>();
         Map<String, Integer> smt = new HashMap<>();
         for (String line : Files.readAllLines(csvFile)) {
             Matcher smtOutcome = SMT_OUTCOME.matcher(line);
-            if (line.startsWith("open goals;")) {
-                openGoals = Integer.parseInt(line.substring("open goals;".length()).trim());
-            } else if (line.startsWith("Nodes;")) {
-                // KeY formats large numbers with thousands separators, e.g. "100,001"
-                nodes = Long.parseLong(line.substring("Nodes;".length()).trim().replace(",", ""));
-            } else if (smtOutcome.matches()) {
+            int separator = line.indexOf(';');
+            if (smtOutcome.matches()) {
                 smt.put(smtOutcome.group(1), Integer.parseInt(smtOutcome.group(2)));
-            } else if (line.startsWith("Automode time;")) {
-                String value = line.substring("Automode time;".length()).trim();
-                if (value.endsWith("ms")) value = value.substring(0, value.length() - 2);
-                try {
-                    automodeMillis = Long.parseLong(value);
-                } catch (NumberFormatException ignored) {
-                }
+            } else if (separator > 0) {
+                String key = line.substring(0, separator);
+                String value = line.substring(separator + 1).trim();
+                // KeY writes the automode time twice, e.g. "15.7s" and "15784ms"
+                if (key.equals(AUTOMODE_TIME) && !value.endsWith("ms")) continue;
+                values.put(key, value);
             }
         }
-        if (openGoals == null) {
-            return new ProofResult(ProofStatus.KEY_ERROR, null, automodeMillis, nodes, null);
+        Long loadMillis = parseLong(values.get("Load time"));
+        Long z3Millis = parseLong(values.get("Z3 time"));
+        if ("true".equals(values.get("Timed out"))) {
+            return new ProofResult(ProofStatus.KEY_TIMEOUT, null, null, null, null, loadMillis, z3Millis);
         }
-        SmtOutcomes smtOutcomes = smt.isEmpty() ? null : new SmtOutcomes(smt.getOrDefault("counterexample", 0),
+        Long openGoals = parseCount(values.get("open goals"));
+        if (openGoals == null) return ProofResult.of(ProofStatus.KEY_ERROR);
+        Long nodes = parseCount(values.get("Nodes"));
+        String automode = values.get(AUTOMODE_TIME);
+        Long automodeMillis = automode == null ? null : parseLong(automode.replace("ms", ""));
+        SmtOutcomes smtOutcomes = new SmtOutcomes(smt.getOrDefault("counterexample", 0),
                 smt.getOrDefault("unknown", 0), smt.getOrDefault("timeout", 0), smt.getOrDefault("error", 0));
-        return new ProofResult(openGoals == 0 ? ProofStatus.CLOSED : ProofStatus.OPEN, openGoals, automodeMillis, nodes,
-                smtOutcomes);
+
+        ProofStatus status = openGoals == 0 ? ProofStatus.CLOSED : ProofStatus.OPEN;
+        Long maxApplications = readMaxAutomaticApplications(proofFile);
+        if (status == ProofStatus.OPEN && nodes != null && maxApplications != null && nodes >= maxApplications) {
+            status = ProofStatus.STEP_LIMIT;
+        }
+        return new ProofResult(status, openGoals.intValue(), automodeMillis, nodes, smtOutcomes, loadMillis, z3Millis);
     }
 
-    private List<String> buildKeYCommand() {
-        List<String> command = new ArrayList<>();
-        command.add("java");
-        if (keyMemory != null) {
-            command.add("-Xmx" + keyMemory);
+    private static Long parseLong(String value) {
+        if (value == null) return null;
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return null;
         }
-        command.add("-jar");
-        command.add(resolveKeyJar().toAbsolutePath().toString());
-        command.add("--auto");
-        command.add("--smt-open-goals");
-        command.add(keYProofFile.toAbsolutePath().toString());
-        return command;
     }
 
-    private static Path resolveKeyJar() {
-        Path keyDir = findProjectRoot().resolve(KEY_DIR);
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(keyDir, "key*exe*.jar")) {
-            for (Path entry : stream) {
-                return entry;
-            }
-        } catch (Exception e) {
-            throw new RuntimeException("Could not scan for KeY JAR in " + keyDir, e);
+    /** KeY formats large numbers with thousands separators, e.g. "100,001". */
+    private static Long parseCount(String value) {
+        return value == null ? null : parseLong(value.replace(",", ""));
+    }
+
+    private static Long readMaxAutomaticApplications(Path proofFile) throws Exception {
+        Matcher m = MAX_APPLICATIONS_SETTING.matcher(Files.readString(proofFile));
+        return m.find() ? Long.parseLong(m.group(1)) : null;
+    }
+
+    private static Path resolveKeyProverLib() {
+        Path lib = findProjectRoot().resolve(KEY_PROVER_LIB);
+        if (!Files.isDirectory(lib)) {
+            throw new RuntimeException("No " + lib + "; run ./gradlew :key-prover:installDist");
         }
-        throw new RuntimeException("No KeY JAR found in " + keyDir + "\nPlace a key*.jar file there.");
+        return lib;
     }
 
 }
