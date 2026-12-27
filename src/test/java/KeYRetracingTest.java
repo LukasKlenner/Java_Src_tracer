@@ -1,3 +1,4 @@
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -10,18 +11,40 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+/**
+ * Retraces the trace of every test case with KeY. All test cases are annotated and proved before the tests, in a
+ * single KeY process (so KeY and the JVM start only once); every test then checks the result of its own case.
+ */
 public class KeYRetracingTest {
 
     private static final Path RESOURCES_DIR = Path.of("src/test/resources/trace-tests/successful");
 
-    private static final Path FAILED_TESTS_DIR =
-            Path.of("build", "failed-test-artifacts");
+    /** Limit of a single proof (loading and automode), so a proof that does not terminate fails only its case. */
+    private static final int PROOF_TIMEOUT_SECONDS = 300;
+
+    private static final String LOG_START = "KeyProver: proving ";
+
+    /** A prepared case: the directory of its proof obligation, and the exception of annotate (or null). */
+    private record Case(Path outputDir, Exception annotateError) {
+        Path proofFile() {
+            return outputDir.resolve("proof.key");
+        }
+    }
+
+    private static final Map<String, Case> provable = new HashMap<>();
+
+    private static final Map<String, Case> unprovable = new HashMap<>();
+
+    private static final Map<Path, KeY.ProofResult> results = new HashMap<>();
 
     static Stream<Arguments> testCases() throws IOException {
         try (var paths = Files.walk(RESOURCES_DIR)) {
@@ -41,33 +64,6 @@ public class KeYRetracingTest {
         }
     }
 
-    @ParameterizedTest(name = "[{index}] {0}")
-    @MethodSource("testCases")
-    void testRetracing(
-            String testName,
-            Path testDir,
-            @TempDir Path tempDir) throws Exception {
-
-        Path inputFile = testDir.resolve("Input.java");
-        Path expectedTraceFile = testDir.resolve("expected.trace.txt");
-
-        if (!Files.exists(inputFile)) {
-            fail("Missing Input.java in " + testDir);
-        }
-        if (!Files.exists(expectedTraceFile)) {
-            fail("Missing expected.trace.txt in " + testDir);
-        }
-
-        KeY key = retrace(testName, testDir, inputFile, tempDir);
-
-        KeY.ProofResult result = key.readProofResult();
-        if (result.status() != KeY.ProofStatus.CLOSED) {
-            preserveArtifacts(testName, tempDir);
-            fail("The proof is not closed: " + result);
-        }
-
-    }
-
     /** The test cases whose input has a contract. */
     static Stream<Arguments> contractTestCases() throws IOException {
         return testCases().filter(args -> {
@@ -79,45 +75,106 @@ public class KeYRetracingTest {
         });
     }
 
+    /** Annotates all test cases and proves them in one KeY process. */
+    @BeforeAll
+    static void proveAll(@TempDir Path tempDir) throws Exception {
+        int index = 0;
+        for (Arguments args : testCases().toList()) {
+            String testName = (String) args.get()[0];
+            Path testDir = (Path) args.get()[1];
+            Path outputDir = Files.createDirectories(tempDir.resolve("provable").resolve(String.valueOf(index++)));
+            provable.put(testName, annotate(testName, testDir, testDir.resolve("Input.java"), outputDir));
+        }
+        index = 0;
+        for (Arguments args : contractTestCases().toList()) {
+            String testName = (String) args.get()[0];
+            Path testDir = (Path) args.get()[1];
+            Path caseDir = Files.createDirectories(tempDir.resolve("unprovable").resolve(String.valueOf(index++)));
+            Path inputFile = caseDir.resolve("Input.java");
+            Files.writeString(inputFile, Files.readString(testDir.resolve("Input.java"))
+                    .replaceAll("@ ensures .*;", "@ ensures false;"));
+            unprovable.put(testName, annotate(testName, testDir, inputFile, Files.createDirectory(caseDir.resolve("out"))));
+        }
+
+        List<Path> proofFiles = Stream.concat(provable.values().stream(), unprovable.values().stream())
+                .map(Case::proofFile).filter(Files::isRegularFile).sorted().toList();
+        Path log = tempDir.resolve("key.log");
+        KeY key = new KeY(proofFiles, null, log);
+        key.run(PROOF_TIMEOUT_SECONDS);
+        for (Path proofFile : proofFiles) {
+            results.put(proofFile, key.readProofResult(proofFile));
+        }
+        splitLog(log);
+    }
+
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("testCases")
+    void testRetracing(String testName, Path testDir) throws Exception {
+        Case retraced = provable.get(testName);
+        KeY.ProofResult result = result(retraced);
+        if (result.status() != KeY.ProofStatus.CLOSED) {
+            preserveArtifacts(testName, retraced.outputDir());
+            fail("The proof is not closed: " + result + annotateMessage(retraced));
+        }
+    }
+
     /**
      * A contradiction between trace and program closes a proof as well. So the proof must stay open if the
      * postcondition of the test case is replaced by false.
      */
     @ParameterizedTest(name = "[{index}] {0}")
     @MethodSource("contractTestCases")
-    void testUnprovableContract(
-            String testName,
-            Path testDir,
-            @TempDir Path tempDir) throws Exception {
-
-        Path inputFile = tempDir.resolve("Input.java");
-        Files.writeString(inputFile, Files.readString(testDir.resolve("Input.java"))
-                .replaceAll("@ ensures .*;", "@ ensures false;"));
-
-        Path outputDir = Files.createDirectory(tempDir.resolve("out"));
-        KeY key = retrace(testName, testDir, inputFile, outputDir);
-
-        if (key.readProofResult().status() != KeY.ProofStatus.OPEN) {
-            preserveArtifacts(testName + "-unprovable", outputDir);
-            fail("The proof of a false postcondition is not open: " + key.readProofResult());
+    void testUnprovableContract(String testName, Path testDir) throws Exception {
+        Case retraced = unprovable.get(testName);
+        KeY.ProofResult result = result(retraced);
+        if (result.status() != KeY.ProofStatus.OPEN) {
+            preserveArtifacts(testName + "-unprovable", retraced.outputDir());
+            fail("The proof of a false postcondition is not open: " + result + annotateMessage(retraced));
         }
     }
 
-    /** Traces the input and runs KeY on the resulting proof obligation. */
-    private static KeY retrace(String testName, Path testDir, Path inputFile, Path outputDir) throws Exception {
+    /** Traces the input and generates the proof obligation in {@code outputDir}. */
+    private static Case annotate(String testName, Path testDir, Path inputFile, Path outputDir) throws Exception {
         try {
-            java.util.List<String> cli = new java.util.ArrayList<>(java.util.List.of("annotate", "--strictRetracing"));
+            List<String> cli = new ArrayList<>(List.of("annotate", "--strictRetracing"));
             cli.addAll(TraceRecordingTest.startMethodOptions(testDir));
-            cli.addAll(java.util.List.of("-o", outputDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
+            cli.addAll(List.of("-o", outputDir.toAbsolutePath().toString(), inputFile.toAbsolutePath().toString()));
             Main.main(cli.toArray(String[]::new));
+            return new Case(outputDir, null);
         } catch (Exception e) {
+            // the proof is attempted anyway if a proof obligation was written
             System.out.println("Exception during trace recording for test case: " + testName);
-            // silently ignore exceptions, as we are only interested in the trace output
+            return new Case(outputDir, e);
         }
+    }
 
-        KeY key = new KeY(outputDir.resolve("proof.key"));
-        key.run(null);
-        return key;
+    /** The result of the proof of the case; KEY_ERROR if annotate wrote no proof obligation. */
+    private static KeY.ProofResult result(Case retraced) {
+        return results.getOrDefault(retraced.proofFile(), KeY.ProofResult.of(KeY.ProofStatus.KEY_ERROR));
+    }
+
+    private static String annotateMessage(Case retraced) {
+        return retraced.annotateError() == null ? "" : " (annotate failed: " + retraced.annotateError() + ")";
+    }
+
+    /** Writes the part of the log of the KeY process that belongs to each proof as key.log next to its file. */
+    private static void splitLog(Path log) throws IOException {
+        if (!Files.exists(log)) return;
+        Path current = null;
+        StringBuilder part = new StringBuilder();
+        for (String line : Files.readAllLines(log)) {
+            if (line.startsWith(LOG_START)) {
+                writeLogPart(current, part);
+                current = Path.of(line.substring(LOG_START.length()).trim());
+                part.setLength(0);
+            }
+            part.append(line).append(System.lineSeparator());
+        }
+        writeLogPart(current, part);
+    }
+
+    private static void writeLogPart(Path proofFile, StringBuilder part) throws IOException {
+        if (proofFile != null) Files.writeString(proofFile.resolveSibling("key.log"), part);
     }
 
     private static void preserveArtifacts(String testName, Path outputDir) throws IOException {
