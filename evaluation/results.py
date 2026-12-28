@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from common import ORIGINAL, read_csv, version_dir
 
 NO_RESULT = ("step_limit", "key_timeout", "key_error")  # proofs that are neither closed nor open
+# paths whose run ends with a resource error (stack overflow, out of memory): prove does not retrace them, because KeY's
+# model of Java has no such limits
+NOT_RETRACED = "not_retraced"
 
 # classes of a path by what flags it as faulty, in the order they are checked
 CRASH = "crash"  # an input of the path crashes without asserts
@@ -27,7 +30,7 @@ class Input:
 
 @dataclass
 class Proof:
-    status: str  # closed, open or one of NO_RESULT
+    status: str  # closed, open, one of NO_RESULT or NOT_RETRACED
     nodes: int | None
     wall_s: float
     automode_s: float | None  # includes z3_s
@@ -43,7 +46,7 @@ class Proof:
 
     @property
     def has_result(self):
-        return self.status not in NO_RESULT
+        return self.status not in NO_RESULT and self.status != NOT_RETRACED
 
 
 @dataclass
@@ -52,6 +55,11 @@ class Path:
     trace_length: int
     inputs: list[Input]
     proof: Proof | None  # the per-trace proof
+
+    @property
+    def retraced(self):
+        """False if prove did not retrace the path (NOT_RETRACED) or has not run."""
+        return self.proof is not None and self.proof.status != NOT_RETRACED
 
     @property
     def key_has_result(self):
@@ -120,7 +128,7 @@ class Version:
         with one job). None if no proof is open or a proof before the first open one has no time."""
         busy_until = 0.0
         for path in sorted(self.paths, key=lambda p: min((i.found_s for i in p.inputs), default=0.0)):
-            if path.proof is None:
+            if not path.retraced:
                 continue
             start = max(busy_until, min((i.found_s for i in path.inputs), default=0.0))
             busy_until = start + path.proof.wall_s

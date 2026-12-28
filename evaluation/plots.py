@@ -98,7 +98,7 @@ def plot_path_classes(benchmarks, path):
     ax.tick_params(axis="y", colors=TEXT)
 
     handles = [Patch(facecolor=color, label=name) for _, name, color in CLASS_STYLES]
-    handles.append(Patch(facecolor=SURFACE, edgecolor=TEXT_SECONDARY, hatch="////", label="No KeY result"))
+    handles.append(Patch(facecolor=SURFACE, edgecolor=TEXT_SECONDARY, hatch="////", label="No KeY result or not retraced"))
     fig.legend(handles=handles, loc="outside upper left", ncols=3, frameon=False, fontsize=8, labelcolor=TEXT)
     save(fig, path)
 

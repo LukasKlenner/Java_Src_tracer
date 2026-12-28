@@ -46,7 +46,8 @@ def summarize(benchmark):
         "equivalent_flagged_by_asserts": sum(v.found_by_asserts for v in equivalent),
         "equivalent_flagged_by_key": sum(v.found_by_key for v in equivalent),
         "paths": len(paths),
-        "paths_without_key_result": sum(not p.key_has_result for p in paths),
+        "paths_without_key_result": sum(p.retraced and not p.key_has_result for p in paths),
+        "paths_not_retraced": sum(p.proof is not None and not p.retraced for p in paths),
         "inputs_without_path": count_inputs_without_path(benchmark),
         "failed": len(benchmark.failed),
         "not_run": benchmark.mutants_not_run,
@@ -141,7 +142,7 @@ def total(times):
 def multi_trace_rows(benchmark):
     rows = []
     for version in benchmark.versions:
-        per_trace = [p.proof for p in version.paths if p.proof is not None]
+        per_trace = [p.proof for p in version.paths if p.retraced]  # the paths of the multi-trace proof
         multi = version.multi_proof
         if not per_trace or multi is None:
             continue
@@ -192,9 +193,10 @@ def print_summaries(summaries):
     print("\nCompleteness")
     rows = []
     for s in summaries:
-        rows.append([s["program"], s["paths"], s["paths_without_key_result"], s["inputs_without_path"], s["failed"],
-                     s["not_run"]])
-    print_table(["program", "paths", "without KeY result", "inputs without path", "failed", "not run"], rows)
+        rows.append([s["program"], s["paths"], s["paths_without_key_result"], s["paths_not_retraced"],
+                     s["inputs_without_path"], s["failed"], s["not_run"]])
+    print_table(["program", "paths", "without KeY result", "not retraced (resource error)", "inputs without path",
+                 "failed", "not run"], rows)
 
 
 def print_paths(benchmarks):

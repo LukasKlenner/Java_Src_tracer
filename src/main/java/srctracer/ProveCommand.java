@@ -26,11 +26,17 @@ import java.util.regex.Pattern;
  * In both modes, KeY applies --key-timeout to loading and auto mode of a proof, not to the start of its JVM (see
  * {@link KeY}).
  * <p>
+ * Paths whose run ends because the JVM ran out of a resource ({@link #RESOURCE_ERRORS}, e.g. a stack overflow of an
+ * endless recursion) are not retraced: KeY's model of Java has no such limits, so these traces cannot be retraced (and
+ * they are often very long). They get a per_trace line with the status not_retraced, and the multi-trace proof covers
+ * only the other paths.
+ * <p>
  * proofs.csv gets one line per proof. If the command is started again, the proofs listed there are skipped, except
  * those with key_error (e.g. KeY was killed by an interrupt); their last line counts.
  * <ul>
  * <li>{@code mode}: per_trace or multi_trace; {@code path}: the path, or "all" for multi_trace
- * <li>{@code status}: closed, open (a finding) or no result: step_limit, key_timeout, key_error
+ * <li>{@code status}: closed, open (a finding), no result (step_limit, key_timeout, key_error) or not_retraced (no
+ *     proof, see above; the time columns are 0 or empty)
  * <li>{@code wall_ms} = {@code startup_ms} (loading and saving, and the JVM start for multi_trace and the first per_trace
  *     proof) + {@code automode_ms}, which includes
  *     {@code z3_ms}. After a timeout, automode_ms and startup_ms are empty, and so is z3_ms if the KeY process had
@@ -45,13 +51,20 @@ final class ProveCommand {
     private static final String PER_TRACE = "per_trace";
     private static final String MULTI_TRACE = "multi_trace";
     private static final String ALL_PATHS = "all";
+    private static final String NOT_RETRACED = "not_retraced";
+
+    /** Outcomes (exception classes in inputs.csv) of runs that ended because the JVM ran out of a resource. */
+    static final Set<String> RESOURCE_ERRORS = Set.of("java.lang.StackOverflowError", "java.lang.OutOfMemoryError");
 
     private static final Pattern STEP_LIMIT = Pattern.compile("(\"MaximumNumberOfAutomaticApplications\" : )(\\d+)");
 
     private final FuzzCommand.Options options;
     private final Path output;
     private final TracedProgram program;
+    /** The paths to retrace, in the order of paths.csv. */
     private final List<String> paths = new ArrayList<>();
+    /** The paths with a run that ended with one of {@link #RESOURCE_ERRORS}. */
+    private final List<String> notRetraced = new ArrayList<>();
     private final Set<String> finishedProofs = new HashSet<>();
 
     private ProveCommand(Main.TraceArgs args) throws IOException {
@@ -60,8 +73,13 @@ final class ProveCommand {
         this.program = new TracedProgram(args);
         Path pathsCsv = output.resolve(CollectCommand.PATHS_CSV);
         if (!Files.exists(pathsCsv)) throw new IllegalArgumentException("No complete output of collect in " + output);
+        Set<String> resourceErrorPaths = new HashSet<>();
+        for (String[] row : CsvFile.readRows(output.resolve("inputs.csv"))) {
+            // outcome, outcome_asserts, path
+            if (RESOURCE_ERRORS.contains(row[4]) || RESOURCE_ERRORS.contains(row[6])) resourceErrorPaths.add(row[8]);
+        }
         for (String[] row : CsvFile.readRows(pathsCsv)) {
-            paths.add(row[0]);
+            (resourceErrorPaths.contains(row[0]) ? notRetraced : paths).add(row[0]);
         }
     }
 
@@ -79,6 +97,7 @@ final class ProveCommand {
         try (CsvFile csv = CsvFile.append(proofsCsv, "mode", "path", "status", "open_goals", "nodes", "wall_ms",
                 "startup_ms", "automode_ms", "z3_ms", "z3_answer", "paths", "trace_length", "prefix_tree_nodes")) {
             if (options.multiTrace() == null || !options.multiTrace()) {
+                writeNotRetraced(csv);
                 provePerTrace(csv);
             }
             if ((options.multiTrace() == null || options.multiTrace()) && !paths.isEmpty()) {
@@ -130,6 +149,17 @@ final class ProveCommand {
                 automode == null ? null : wallMillis - automode, automode, result.z3Millis(), z3Answer(result.smt()),
                 provenPaths.size(), traceLength, TraceElements.prefixTreeNodes(traces));
         TraceVerifier.print(mode + " " + name, result);
+    }
+
+    /** A per_trace line without a proof for each path that is not retraced. */
+    private void writeNotRetraced(CsvFile csv) throws IOException {
+        for (String path : notRetraced) {
+            if (finishedProofs.contains(PER_TRACE + " " + path)) continue;
+            Path trace = output.resolve(CollectCommand.TRACES_DIR).resolve(Main.traceFileName(path, false));
+            int traceLength = TraceElements.split(Files.readString(trace)).size();
+            csv.write(PER_TRACE, path, NOT_RETRACED, null, null, 0, 0, 0, 0, "", 1, traceLength, traceLength);
+            System.out.println("  " + PER_TRACE + " " + path + ": not retraced (run ends with a resource error)");
+        }
     }
 
     /** The per-trace proofs of all paths without a result, in one KeY process. */
