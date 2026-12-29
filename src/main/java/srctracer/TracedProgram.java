@@ -46,7 +46,7 @@ final class TracedProgram {
     /**
      * Runs the harness compiled by {@link #compileInstrumented} on the input. Returns the trace of the first call of
      * the traced method, or null if the input does not reach it (an empty trace would be a prefix of all others).
-     * A text trace is cut off after {@code maxChars}.
+     * A text trace is cut off after {@code maxChars}, and the program is stopped there.
      */
     byte[] trace(Path instrumentedClassDir, Path runtimeJar, byte[] input, int maxChars) throws Exception {
         try (URLClassLoader cl = Main.createClassLoader(instrumentedClassDir, runtimeJar)) {

@@ -30,9 +30,13 @@ final class FuzzCommand {
     /** Per-input timeout of a --corpus replay without --jazzer-timeout (libFuzzer's default). */
     private static final int DEFAULT_REPLAY_TIMEOUT_SECONDS = 1200;
 
-    /** @param multiTrace the proof mode, null if not given */
+    /**
+     * @param multiTrace      the proof mode, null if not given
+     * @param fuzzWithAsserts collect: Jazzer fuzzes the Assert harness (default) instead of the plain one
+     */
     record Options(FuzzOracle oracle, Boolean multiTrace, Path corpus, int duration, Long seed, Integer jazzerTimeout,
-                   Integer maxLen, Integer keyTimeout, String keyMemory, int keyJobs, boolean stopOnBug) {
+                   Integer maxLen, Integer keyTimeout, String keyMemory, int keyJobs, boolean stopOnBug,
+                   boolean fuzzWithAsserts) {
 
         static final class Builder {
             FuzzOracle oracle = FuzzOracle.KEY;
@@ -46,6 +50,7 @@ final class FuzzCommand {
             String keyMemory = "8g";
             int keyJobs = 1;
             boolean stopOnBug;
+            boolean fuzzWithAsserts = true;
 
             Options build() {
                 if (keyJobs < 1) throw new IllegalArgumentException("--key-jobs must be at least 1");
@@ -53,7 +58,7 @@ final class FuzzCommand {
                     throw new IllegalArgumentException("--corpus: not a directory: " + corpus);
                 }
                 return new Options(oracle, multiTrace, corpus, duration, seed, jazzerTimeout, maxLen, keyTimeout,
-                        keyMemory, keyJobs, stopOnBug);
+                        keyMemory, keyJobs, stopOnBug, fuzzWithAsserts);
             }
         }
     }
@@ -190,9 +195,9 @@ final class FuzzCommand {
         System.out.println("Replaying " + entries.size() + " corpus entries from " + options.corpus() + " (oracle: "
                 + options.oracle().cliName() + ", timeout per input: " + timeoutSeconds + "s) ...");
 
-        HarnessRunner runner = new HarnessRunner(harnessClassDir, runtimeJar, className, timeoutSeconds);
         int replayed = 0, failures = 0;
-        try (ReplayResultsWriter replayResults = new ReplayResultsWriter(args.output())) {
+        try (HarnessRunner runner = new HarnessRunner(harnessClassDir, runtimeJar, className, timeoutSeconds);
+             ReplayResultsWriter replayResults = new ReplayResultsWriter(args.output())) {
             for (Path source : entries) {
                 if (verifier != null && verifier.stoppedOnBug()) break;
                 Path entry = Files.copy(source, corpusDir.resolve(source.getFileName()), REPLACE_EXISTING,

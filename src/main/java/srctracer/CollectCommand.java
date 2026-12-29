@@ -21,8 +21,8 @@ import java.util.regex.Pattern;
 /**
  * The collect command, first half of the evaluation of one program version ({@link ProveCommand} is the second):
  * <ol>
- * <li>Jazzer fuzzes the Assert harness from the start inputs and continues after findings (--duration 0: no fuzzing,
- *     only the start inputs are used),
+ * <li>Jazzer fuzzes the Assert harness (--fuzz-harness plain: the harness without asserts) from the start inputs and
+ *     continues after findings (--duration 0: no fuzzing, only the start inputs are used),
  * <li>every input (start inputs, corpus, Jazzer's findings; equal ones once) runs once on the harness without and once
  *     on the harness with asserts,
  * <li>every input is traced once; equal traces are one path.
@@ -111,7 +111,7 @@ final class CollectCommand {
             classDirs.add(tracedDir);
 
             List<Input> inputs = copyStartInputs();
-            if (options.duration() > 0) inputs.addAll(fuzz(assertDir, inputs));
+            if (options.duration() > 0) inputs.addAll(fuzz(options.fuzzWithAsserts() ? assertDir : plainDir, inputs));
             runAndTrace(inputs, plainDir, assertDir, program, tracedDir);
             writePaths();
             System.out.println("Complete. " + inputs.size() + " inputs, " + paths.size() + " paths");
@@ -135,7 +135,7 @@ final class CollectCommand {
     }
 
     /** Runs Jazzer, writes jazzer.csv and returns the inputs it found, without those equal to an earlier input. */
-    private List<Input> fuzz(Path assertDir, List<Input> startInputs) throws Exception {
+    private List<Input> fuzz(Path harnessDir, List<Input> startInputs) throws Exception {
         List<String> jazzerArgs = new ArrayList<>(List.of("--keep_going=" + Integer.MAX_VALUE,
                 "-timeout=" + inputTimeoutSeconds()));
         if (options.seed() != null) jazzerArgs.add("-seed=" + options.seed());
@@ -143,7 +143,7 @@ final class CollectCommand {
 
         System.out.println("Starting Jazzer for " + options.duration() + "s ...");
         long start = System.currentTimeMillis();
-        Process jazzer = Jazzer.start(className, assertDir, corpusDir, options.duration(), output, jazzerArgs);
+        Process jazzer = Jazzer.start(className, harnessDir, corpusDir, options.duration(), output, jazzerArgs);
         try {
             if (!jazzer.waitFor(options.duration() + JAZZER_SLACK_SECONDS, TimeUnit.SECONDS)) {
                 throw new IOException("Jazzer did not stop after " + options.duration() + "s");
@@ -224,9 +224,9 @@ final class CollectCommand {
 
     private void runAndTrace(List<Input> inputs, Path plainDir, Path assertDir, TracedProgram program, Path tracedDir)
             throws Exception {
-        HarnessRunner plain = new HarnessRunner(plainDir, runtimeJar, className, inputTimeoutSeconds());
-        HarnessRunner withAsserts = new HarnessRunner(assertDir, runtimeJar, className, inputTimeoutSeconds());
-        try (CsvFile csv = CsvFile.create(output.resolve("inputs.csv"), "input", "bytes_hex", "start_input", "found_ms",
+        try (HarnessRunner plain = new HarnessRunner(plainDir, runtimeJar, className, inputTimeoutSeconds());
+             HarnessRunner withAsserts = new HarnessRunner(assertDir, runtimeJar, className, inputTimeoutSeconds());
+             CsvFile csv = CsvFile.create(output.resolve("inputs.csv"), "input", "bytes_hex", "start_input", "found_ms",
                 "outcome", "run_ms", "outcome_asserts", "run_asserts_ms", "path")) {
             for (Input input : inputs) {
                 long start = System.currentTimeMillis();

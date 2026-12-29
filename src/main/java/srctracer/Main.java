@@ -58,7 +58,8 @@ public class Main {
               --strictRetracing         Strict retracing (annotate)
               --                        Arguments of main (trace, annotate)
 
-            Fuzz options (collect: --corpus to --max-len; prove: --proof-mode, --key-timeout, --key-memory):
+            Fuzz options (collect: --corpus to --max-len and --fuzz-harness; prove: --proof-mode, --key-timeout,
+            --key-memory):
               --oracle <name>           What flags an input as buggy (default: key):
                                           crash    Jazzer on <X>.java, crashes only
                                           runtime  Jazzer on <X>Assert.java (Java asserts)
@@ -80,6 +81,8 @@ public class Main {
               --key-memory <size>       JVM heap per KeY process (default: 8g)
               --key-jobs <n>            Parallel KeY proofs, per-trace only (default: 1)
               --stop-on-bug             Stop at the first Jazzer finding or open per-trace proof
+              --fuzz-harness <h>        collect: the harness Jazzer fuzzes, assert (<X>Assert.java, default) or
+                                        plain (<X>.java); every input still runs on both
             """;
 
     public static final String DEFAULT_FUNCTION_DB_NAME = "functions.csv";
@@ -236,6 +239,11 @@ public class Main {
                 case "--key-memory" -> fuzzOptions.keyMemory = args.value(arg);
                 case "--key-jobs" -> fuzzOptions.keyJobs = args.intValue(arg);
                 case "--stop-on-bug" -> fuzzOptions.stopOnBug = true;
+                case "--fuzz-harness" -> fuzzOptions.fuzzWithAsserts = switch (args.value(arg)) {
+                    case "assert" -> true;
+                    case "plain" -> false;
+                    default -> throw usageError("--fuzz-harness: expected assert or plain");
+                };
                 default -> {
                     if (arg.startsWith("-")) throw usageError("Unknown option: " + arg);
                     inputs.add(Path.of(arg));
@@ -301,10 +309,14 @@ public class Main {
         Class<?> trace = cl.loadClass("srctracer.Trace");
         String start = onEntry ? "trace_start_on_entry" : "trace_start";
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        // Once the text trace has maxChars characters, every further write throws TraceLimitReached, which the
+        // runtime does not catch (it is no Exception), so the program stops instead of running on untraced (e.g. an
+        // almost endless loop). The trace is cut off there; Main.invoke ignores the error like any other.
         StringWriter text = new StringWriter() {
             @Override
             public void write(String s) {
-                if (getBuffer().length() < maxChars) super.write(s);
+                if (getBuffer().length() >= maxChars) throw new TraceLimitReached();
+                super.write(s);
             }
         };
         if (binary) {
@@ -313,8 +325,17 @@ public class Main {
             trace.getMethod(start, Writer.class).invoke(null, text);
         }
         run.run();
-        trace.getMethod("trace_end").invoke(null);
+        if (binary || text.getBuffer().length() < maxChars) {
+            trace.getMethod("trace_end").invoke(null);
+        }
         return binary ? bytes.toByteArray() : text.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Stops the traced program once its text trace has reached the maximum length (see {@link #recordTrace}). */
+    private static final class TraceLimitReached extends Error {
+        TraceLimitReached() {
+            super("trace length limit reached", null, false, false);
+        }
     }
 
     /** Whether the start method was entered in the last {@link #recordTrace} with {@code onEntry}. */
