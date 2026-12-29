@@ -6,12 +6,15 @@ import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
+import com.github.javaparser.ast.expr.BinaryExpr;
+import com.github.javaparser.ast.expr.BooleanLiteralExpr;
+import com.github.javaparser.ast.expr.CharLiteralExpr;
 import com.github.javaparser.ast.expr.EnclosedExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.IntegerLiteralExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
+import com.github.javaparser.ast.expr.LongLiteralExpr;
 import com.github.javaparser.ast.expr.LiteralExpr;
-import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
@@ -25,6 +28,7 @@ import com.github.javaparser.ast.stmt.DoStmt;
 import com.github.javaparser.ast.stmt.ForEachStmt;
 import com.github.javaparser.ast.stmt.ForStmt;
 import com.github.javaparser.ast.stmt.IfStmt;
+import com.github.javaparser.ast.stmt.LabeledStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.stmt.SwitchEntry;
@@ -262,6 +266,76 @@ public class JavaParserUtil {
         });
     }
 
+    /**
+     * Whether a while or for loop can complete normally (JLS 14.22): its condition is not a constant expression with
+     * the value true, or a break exits it. If it cannot, javac rejects any statement after it as unreachable.
+     */
+    public static boolean canCompleteNormally(Statement loop) {
+        Optional<Expression> condition;
+        if (loop instanceof WhileStmt w) condition = Optional.of(w.getCondition());
+        else if (loop instanceof ForStmt f) condition = f.getCompare(); // none: always true
+        else return true; // for-each; do-while, whose condition the instrumenter wraps into a call (never constant)
+        if (condition.isPresent() && !Boolean.TRUE.equals(constantValue(condition.get()))) return true;
+
+        List<String> labels = new java.util.ArrayList<>();
+        for (Node cur = loop.getParentNode().orElse(null); cur instanceof LabeledStmt l;
+             cur = l.getParentNode().orElse(null)) {
+            labels.add(l.getLabel().asString());
+        }
+        return !loop.findAll(BreakStmt.class, b -> b.getLabel()
+                .map(label -> labels.contains(label.asString()))
+                .orElseGet(() -> findBreakTarget(b).orElse(null) == loop)).isEmpty();
+    }
+
+    /**
+     * The value of a constant expression built from boolean, integer and char literals with logical operators and
+     * comparisons (Boolean, or Long for integral values); null if the expression is not of this form. Arithmetic is
+     * left out, so int overflow cannot make the result differ from javac's.
+     */
+    public static Object constantValue(Expression e) {
+        if (e instanceof EnclosedExpr enclosed) return constantValue(enclosed.getInner());
+        if (e instanceof BooleanLiteralExpr b) return b.getValue();
+        try {
+            if (e instanceof IntegerLiteralExpr i) return i.asNumber().longValue();
+            if (e instanceof LongLiteralExpr l) return l.asNumber().longValue();
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        if (e instanceof CharLiteralExpr c) return (long) c.asChar();
+        if (e instanceof UnaryExpr u) {
+            Object value = constantValue(u.getExpression());
+            if (value instanceof Boolean b && u.getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT) return !b;
+            if (value instanceof Long l && u.getOperator() == UnaryExpr.Operator.MINUS) return -l;
+            if (value instanceof Long l && u.getOperator() == UnaryExpr.Operator.PLUS) return l;
+            return null;
+        }
+        if (e instanceof BinaryExpr bin) {
+            Object left = constantValue(bin.getLeft());
+            Object right = constantValue(bin.getRight());
+            if (left instanceof Boolean l && right instanceof Boolean r) {
+                return switch (bin.getOperator()) {
+                    case AND, BINARY_AND -> l && r;
+                    case OR, BINARY_OR -> l || r;
+                    case XOR, NOT_EQUALS -> l ^ r;
+                    case EQUALS -> l.equals(r);
+                    default -> null;
+                };
+            }
+            if (left instanceof Long l && right instanceof Long r) {
+                return switch (bin.getOperator()) {
+                    case LESS -> l < r;
+                    case LESS_EQUALS -> l <= r;
+                    case GREATER -> l > r;
+                    case GREATER_EQUALS -> l >= r;
+                    case EQUALS -> l.equals(r);
+                    case NOT_EQUALS -> !l.equals(r);
+                    default -> null;
+                };
+            }
+        }
+        return null;
+    }
+
     private static boolean isLoop(Node n) {
         return n instanceof WhileStmt
                 || n instanceof DoStmt
@@ -338,6 +412,8 @@ public class JavaParserUtil {
         if (s instanceof ReturnStmt) return true;
         if (s instanceof ThrowStmt) return true;
         if (breakExits && (s instanceof BreakStmt || s instanceof ContinueStmt)) return true;
+        // e.g. while (true) without a break: only left by return or throw (javac rejects a statement after it)
+        if ((s instanceof WhileStmt || s instanceof ForStmt) && !canCompleteNormally(s)) return true;
         if (s instanceof BlockStmt b) {
             if (b.getStatements().isEmpty()) return false;
             return alwaysExitsImpl(b.getStatement(b.getStatements().size() - 1), breakExits);

@@ -1,5 +1,6 @@
 package srctracer.instrumenter.visitors.implicit;
 
+import static srctracer.util.JavaParserUtil.constantValue;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.VariableDeclarator;
@@ -194,6 +195,10 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
                 yield out;
             }
             case WhileStmt ws -> {
+                // A constant condition without short circuit (e.g. 1 < 2) cannot throw and records nothing. It stays
+                // in place, so javac still knows a loop without a break never ends (and accepts the method without a
+                // return after it).
+                if (isConstantWithoutShortCircuit(ws.getCondition())) yield new NodeList<>();
                 NodeList<Statement> out = new NodeList<>();
                 ws.setCondition(emitter.emitLoopCondition(ws.getCondition(), out));
                 yield out;
@@ -215,6 +220,11 @@ public class ImplicitExceptionVisitor extends AbstractInstrumenterVisitor {
             ws.getBody().asBlockStmt().getStatements()
                     .addAll(ImplicitExceptionEmitter.toLoopRefreshStatements(checks));
         }
+    }
+
+    private static boolean isConstantWithoutShortCircuit(Expression condition) {
+        return constantValue(condition) != null && condition.findAll(BinaryExpr.class, b ->
+                b.getOperator() == BinaryExpr.Operator.AND || b.getOperator() == BinaryExpr.Operator.OR).isEmpty();
     }
 
     // ── Loop rewriting (for/do-while/for-each → while) ───────────────────────

@@ -40,6 +40,7 @@ import static com.github.javaparser.StaticJavaParser.parseType;
 import static srctracer.instrumenter.Instrumenter.MAIN_LIFECYCLE_CATCH_PARAM;
 import static srctracer.util.JavaParserUtil.alwaysExits;
 import static srctracer.util.JavaParserUtil.alwaysExitsLoop;
+import static srctracer.util.JavaParserUtil.canCompleteNormally;
 import static srctracer.util.JavaParserUtil.findBreakTarget;
 import static srctracer.util.JavaParserUtil.findEnclosingReturnType;
 import static srctracer.util.JavaParserUtil.insertAfter;
@@ -350,7 +351,11 @@ public class InstrumenterVisitor extends AbstractInstrumenterVisitor {
 
     private void instrumentLoop(Statement loopStmt, BlockStmt body) {
         body.addStatement(0, parseTracerCall(TracerMethod.LOOP_BODY));
-        insertAfter(loopStmt, parseTracerCall(TracerMethod.LOOP_END));
+        // after a loop that cannot complete normally (e.g. while (true) without a break), javac rejects _LOOP_END as
+        // unreachable; it would never run, so the trace is the same without it
+        if (canCompleteNormally(loopStmt)) {
+            insertAfter(loopStmt, parseTracerCall(TracerMethod.LOOP_END));
+        }
         stats.incrementLoopCount();
     }
 
