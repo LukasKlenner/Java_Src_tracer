@@ -3,6 +3,8 @@
   detection_time    killed mutants over the time of the fuzzing campaign per oracle (analyze_mutation_eval.py)
   multi_trace       time of one proof per trace against one proof over all traces (analyze_mutation_eval.py)
   multi_trace_overlap  share of trace elements shared and of proof nodes saved per program (analyze_mutation_eval.py)
+  path_classes_by_harness  path classes of the non-equivalent mutants, fuzzed with and without asserts
+                    (compare_fuzz_harness.py)
   scaling           proof time over trace length (run_scaling.py)
 Each is saved as .png and .pdf.
 """
@@ -103,6 +105,40 @@ def plot_path_classes(benchmarks, path):
     save(fig, path)
 
 
+def plot_path_classes_by_harness(assert_benchmarks, plain_benchmarks, path):
+    """Path classes of the non-equivalent mutants per program, one bar for each harness Jazzer fuzzed."""
+    plain = {b.name: b for b in plain_benchmarks}
+    groups = []
+    for benchmark in assert_benchmarks:
+        if benchmark.faulty_mutants and benchmark.name in plain:
+            groups.append((display_name(benchmark.name), benchmark.faulty_mutants, plain[benchmark.name].faulty_mutants))
+    groups.append(("All", [v for _, a, _ in groups for v in a], [v for _, _, p in groups for v in p]))
+
+    fig, ax = plt.subplots(figsize=(7, 1.3 + 0.75 * len(groups)), layout="constrained")
+    positions, labels = [], []
+    for index, (name, assert_versions, plain_versions) in enumerate(groups):
+        y = index * 2.1 + (0.5 if name == "All" else 0)  # gap before the total
+        for offset, setting, versions in ((0, "with asserts", assert_versions), (0.8, "without", plain_versions)):
+            paths = [p for v in versions for p in v.paths]
+            draw_class_bar(ax, y + offset, paths)
+            positions.append(y + offset)
+            labels.append("%s, %s (n = %d)" % (name, setting, len(paths)) if offset == 0
+                          else "%s (n = %d)" % (setting, len(paths)))
+
+    ax.set_yticks(positions, labels)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1)
+    ax.xaxis.set_major_formatter(PercentFormatter(1))
+    ax.set_xlabel("Share of the n paths of the non-equivalent mutants", color=TEXT_SECONDARY)
+    style_axes(ax, "x")
+    ax.tick_params(axis="y", colors=TEXT)
+
+    handles = [Patch(facecolor=color, label=name) for _, name, color in CLASS_STYLES]
+    handles.append(Patch(facecolor=SURFACE, edgecolor=TEXT_SECONDARY, hatch="////", label="No KeY result or not retraced"))
+    fig.legend(handles=handles, loc="outside upper left", ncols=3, frameon=False, fontsize=8, labelcolor=TEXT)
+    save(fig, path)
+
+
 def draw_class_bar(ax, y, paths):
     left = 0
     for fault_class, _, color in CLASS_STYLES:
@@ -184,27 +220,40 @@ def plot_multi_trace(rows, path):
              ("Proof search", BLUE, lambda r, m: r[m + "_strategy_s"]),
              ("z3", AQUA, lambda r, m: r[m + "_automode_s"] - r[m + "_strategy_s"])]
     modes = [("per_trace", "One proof\nper path", ORANGE, "s"), ("multi_trace", "One proof\nfor all paths", BLUE, "o")]
+    # times in minutes, unless the larger total is below three minutes (small runs)
+    largest = max(sum(r[mode + "_wall_s"] for r in closed) for mode, *_ in modes)
+    unit, scale = ("min", 60) if largest >= 180 else ("s", 1)
     for x, (mode, *_) in enumerate(modes):
         bottom = 0
         for name, color, part in parts:
-            minutes = sum(part(r, mode) for r in closed) / 60
-            if minutes < 0.05:
-                continue
-            ax_total.bar(x, minutes, bottom=bottom, width=0.6, color=color, edgecolor=SURFACE, linewidth=1,
+            value = sum(part(r, mode) for r in closed) / scale
+            if value < 0.01 * largest / scale:
+                continue  # not visible (e.g. z3, which closed proofs hardly need)
+            ax_total.bar(x, value, bottom=bottom, width=0.6, color=color, edgecolor=SURFACE, linewidth=1,
                          label=name if name not in ax_total.get_legend_handles_labels()[1] else None)
-            bottom += minutes
-        ax_total.text(x, bottom, "%.0f min" % bottom, ha="center", va="bottom", fontsize=9, color=TEXT)
+            # the time of every part, to compare the parts of both modes directly: inside the bar if it is high enough,
+            # otherwise to its right
+            if value >= 0.06 * largest / scale:
+                ax_total.text(x, bottom + value / 2, "%.1f" % value, ha="center", va="center", fontsize=8,
+                              color=TEXT if color == NEUTRAL else SURFACE)
+            else:
+                ax_total.text(x + 0.32, bottom + value / 2, "%.1f" % value, ha="left", va="center", fontsize=8,
+                              color=TEXT)
+            bottom += value
+        ax_total.text(x, bottom, "%.1f %s" % (bottom, unit), ha="center", va="bottom", fontsize=9, color=TEXT)
+    ax_total.set_ylim(top=largest / scale * 1.12)
+    ax_total.set_xlim(-0.5, len(modes) - 0.2)
     ax_total.set_xticks(range(len(modes)), [label for _, label, *_ in modes])
-    ax_total.set_ylabel("Total time of %d versions (min)" % len(closed), color=TEXT_SECONDARY)
+    ax_total.set_ylabel("Total time of %d versions (%s)" % (len(closed), unit), color=TEXT_SECONDARY)
     ax_total.set_title("Total time", loc="left", fontsize=10, color=TEXT)
     style_axes(ax_total, "y")
     ax_total.tick_params(axis="x", colors=TEXT)
 
     for mode, label, color, marker in modes:
-        ax_paths.scatter([r["paths"] for r in closed], [r[mode + "_wall_s"] / 60 for r in closed], s=32, color=color,
+        ax_paths.scatter([r["paths"] for r in closed], [r[mode + "_wall_s"] / scale for r in closed], s=32, color=color,
                          marker=marker, edgecolor=SURFACE, linewidth=0.6, label=label.replace("\n", " "))
     ax_paths.set_xlabel("Number of paths (= traces) of the program version", color=TEXT_SECONDARY)
-    ax_paths.set_ylabel("Time (min)", color=TEXT_SECONDARY)
+    ax_paths.set_ylabel("Time (%s)" % unit, color=TEXT_SECONDARY)
     ax_paths.set_ylim(bottom=0)
     ax_paths.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax_paths.set_title("Time per program version", loc="left", fontsize=10, color=TEXT)

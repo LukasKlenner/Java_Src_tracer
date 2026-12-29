@@ -8,6 +8,7 @@ Printed and saved to the run directory:
   key_only.csv     mutants found by KeY but not by the fuzzer with asserts, with an input of each open path, to be
                    confirmed by hand
   multi_trace.csv  per version: one proof per trace compared with one proof over all traces
+  thesis_numbers.txt  the numbers the text of the evaluation chapter states (thesis_numbers.py)
   path_classes, detection_time, multi_trace (.png, .pdf)  see plots.py
 
 Usage:
@@ -21,6 +22,7 @@ import sys
 from statistics import median
 
 import plots
+import thesis_numbers
 from common import read_csv, resolve_run_dir, write_csv
 from results import ASSERT, CRASH, KEY_ONLY, NO_FAULT, load_benchmark, shared_prefix
 
@@ -144,8 +146,8 @@ def multi_trace_rows(benchmark):
     for version in benchmark.versions:
         per_trace = [p.proof for p in version.paths if p.retraced]  # the paths of the multi-trace proof
         multi = version.multi_proof
-        if not per_trace or multi is None:
-            continue
+        if not per_trace or multi is None or any(p.reused for p in per_trace):
+            continue  # with reused results, the per-trace times are not those of one process
         needed = proofs_until_verdict(per_trace)
         rows.append({
             "program": version.program, "mutant": version.mutant, "paths": len(per_trace),
@@ -274,9 +276,16 @@ def main():
     write_csv(os.path.join(run_dir, "key_only.csv"), key_only)
     write_csv(os.path.join(run_dir, "multi_trace.csv"), multi_trace)
     plots.plot_path_classes(benchmarks, os.path.join(run_dir, "path_classes"))
-    plots.plot_detection_time(benchmarks, os.path.join(run_dir, "detection_time"))
+    duration = thesis_numbers.fuzzing_duration(run_dir, benchmarks) or 15
+    plots.plot_detection_time(benchmarks, os.path.join(run_dir, "detection_time"), duration_s=duration)
     plots.plot_multi_trace(multi_trace, os.path.join(run_dir, "multi_trace"))
     plots.plot_multi_trace_overlap(multi_trace, os.path.join(run_dir, "multi_trace_overlap"))
+
+    numbers = thesis_numbers.compute(run_dir, benchmarks, multi_trace)
+    print("\nNumbers of the evaluation chapter\n" + numbers)
+    with open(os.path.join(run_dir, "thesis_numbers.txt"), "w", encoding="utf-8") as f:
+        f.write(numbers)
+    print("Saved " + os.path.join(run_dir, "thesis_numbers.txt"))
 
 
 if __name__ == "__main__":

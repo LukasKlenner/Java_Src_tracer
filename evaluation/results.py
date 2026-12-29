@@ -38,6 +38,7 @@ class Proof:
     z3_answer: str
     trace_length: int  # of all traces of the proof
     prefix_tree_nodes: int
+    reused: bool = False  # per-trace result copied from another run (--reuse-proofs); its times are from there
 
     @property
     def strategy_s(self):
@@ -168,11 +169,13 @@ def load_proofs(directory):
     """(per-trace proofs by path, multi-trace proof or None)"""
     per_trace = {}
     multi_trace = None
+    reused = {row["path"] for row in read_csv(os.path.join(directory, "reused_proofs.csv"))}
     for row in read_csv(os.path.join(directory, "proofs.csv")):  # a repeated proof replaces the earlier one
         proof = Proof(status=row["status"], nodes=int(row["nodes"]) if row["nodes"] else None,
                       wall_s=seconds(row["wall_ms"]), automode_s=seconds(row["automode_ms"]),
                       z3_s=seconds(row["z3_ms"]), z3_answer=row["z3_answer"],
-                      trace_length=int(row["trace_length"]), prefix_tree_nodes=int(row["prefix_tree_nodes"]))
+                      trace_length=int(row["trace_length"]), prefix_tree_nodes=int(row["prefix_tree_nodes"]),
+                      reused=row["mode"] == "per_trace" and row["path"] in reused)
         if row["mode"] == "multi_trace":
             multi_trace = proof
         else:

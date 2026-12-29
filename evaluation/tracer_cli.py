@@ -30,10 +30,12 @@ class Interrupted(Exception):
 
 # ---- commands ----
 
-def collect(sources, output, start_inputs, duration, jazzer_timeout, max_len, seed):
-    """Fuzzes the program and writes jazzer.csv, inputs.csv, paths.csv and traces/ to `output`."""
+def collect(sources, output, start_inputs, duration, jazzer_timeout, max_len, seed, fuzz_harness="assert"):
+    """Fuzzes the program (fuzz_harness: assert or plain) and writes jazzer.csv, inputs.csv, paths.csv and traces/ to
+    `output`."""
     run_command(output, ["collect", sources, "-o", output, "--corpus", start_inputs, "--duration", str(duration),
-                         "--jazzer-timeout", str(jazzer_timeout), "--max-len", str(max_len), "--seed", str(seed)])
+                         "--jazzer-timeout", str(jazzer_timeout), "--max-len", str(max_len), "--seed", str(seed),
+                         "--fuzz-harness", fuzz_harness])
 
 
 def prove(sources, output, key_timeout, key_memory, proof_mode=None):
@@ -151,13 +153,15 @@ def versions():
     }
 
 
-def record_config(path, parameters, session):
+def record_config(path, parameters, session, defaults=None):
     """Writes the parameters and versions to the JSON file and appends the session. If the file exists, the
-    parameters must be the same as before, because the results are continued."""
+    parameters must be the same as before, because the results are continued. `defaults`: values of parameters that
+    were added later, for files written before."""
     config = {"parameters": parameters, "sessions": []}
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
             config = json.load(f)
+        config["parameters"] = {**(defaults or {}), **config["parameters"]}
         if config["parameters"] != parameters:
             sys.exit("%s was started with other parameters:\n  before: %s\n  now:    %s" % (
                 path, config["parameters"], parameters))
