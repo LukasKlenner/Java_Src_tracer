@@ -6,6 +6,7 @@
   path_classes_by_harness  path classes of the non-equivalent mutants, fuzzed with and without asserts
                     (compare_fuzz_harness.py)
   scaling           proof time over trace length (run_scaling.py)
+  overhead          run time and trace length with implicit exceptions relative to without (run_overhead.py)
 Each is saved as .png and .pdf.
 """
 
@@ -346,3 +347,30 @@ def draw_timeouts(ax, rows, programs):
         if timeouts:
             ax.scatter([r["trace_length"] for r in timeouts], [r["wall_s"] for r in timeouts], s=40, marker="^",
                        facecolor="none", edgecolor=color, linewidth=1.4, label=program + ": timeout (total time)")
+
+
+# ---- tracing overhead ----
+
+def plot_overhead(rows, path):
+    """rows: the programs of overhead.csv (without the mean)."""
+    import numpy as np
+    rows = sorted(rows, key=lambda r: r["elements_factor"])
+    y = np.arange(len(rows))
+    fig, (left, right) = plt.subplots(1, 2, figsize=(9, 0.32 * len(rows) + 1.4), sharey=True,
+                                      layout="constrained")
+    height = 0.38
+    for offset, runtime, label, color in ((height / 2, "text", "Text runtime", BLUE),
+                                          (-height / 2, "binary", "Binary runtime", ORANGE)):
+        left.barh(y + offset, [r.get("full_vs_noie_" + runtime) or 0 for r in rows], height, color=color,
+                  label=label)
+    left.set_title("Run time", loc="left", fontsize=10, color=TEXT)
+    right.barh(y, [r["elements_factor"] for r in rows], 2 * height, color=AQUA)
+    right.set_title("Trace elements", loc="left", fontsize=10, color=TEXT)
+    for ax in (left, right):
+        ax.axvline(1, color=TEXT_SECONDARY, linewidth=0.8)
+        ax.set_xlabel("With / without implicit exceptions", color=TEXT_SECONDARY)
+        ax.set_xlim(left=0)
+        style_axes(ax, "x")
+    left.set_yticks(y, [display_name(r["program"]) for r in rows], color=TEXT)
+    left.legend(loc="lower right", frameon=False, fontsize=8, labelcolor=TEXT)
+    save(fig, path)
