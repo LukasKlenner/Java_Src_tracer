@@ -25,12 +25,14 @@ public final class Trace {
     private static final int END       = 0x45; // 'E'
     private static final int RETURN    = 0x52; // 'R'
     private static final int TRY       = 0x54; // 'T'
+    private static final int UNTRY     = 0x55; // 'U'
     private static final int CATCH_T   = 0x68; // ELEM2 CATCH
     private static final int DATA      = 0x70; // ELEM2 DATA
     private static final int LEN_0     = 0x00;
     private static final int LEN_8     = 0x01;
     private static final int LEN_16    = 0x02;
     private static final int LEN_32    = 0x03;
+    private static final int LEN_64    = 0x04;
     private static final int IE_INIT   = 0xFE;
 
     private static final int IE_FLUSH_THRESHOLD = 0xC0;
@@ -168,17 +170,15 @@ public final class Trace {
         putByte(TRY);
     }
 
-    /** No-op in binary mode (matches C #else branch in trace_mode.h). */
+    /** End of a try block without exception ('U', as the text trace; C's binary mode leaves it out). */
     public static void _TRY_END() {
-        // intentionally empty
+        ieFinish();
+        putByte(UNTRY);
     }
 
+    /** Index of the executed catch clause (grows with every executed try block, so it may need more than 16 bits). */
     public static void _CATCH(long idx) {
-        ieFinish();
-        // NUM_16: type byte (CATCH | LEN_16), then 2 bytes little-endian
-        putByte(CATCH_T | LEN_16);
-        putByte((int) (idx & 0xFF));
-        putByte((int) ((idx >> 8) & 0xFF));
+        putNum(CATCH_T, idx);
     }
 
     /**
@@ -200,24 +200,36 @@ public final class Trace {
             _IF();
             throw new NegativeArraySizeException("Negative array size: " + dimension);
         }
-        ieFinish();
-        if (dimension == 0) {
-            putByte(DATA | LEN_0);
-        } else if ((dimension & ~0xFF) == 0) {
-            putByte(DATA | LEN_8);
-            putByte(dimension);
-        } else if ((dimension & ~0xFFFF) == 0) {
-            putByte(DATA | LEN_16);
-            putByte(dimension & 0xFF);
-            putByte((dimension >> 8) & 0xFF);
-        } else {
-            putByte(DATA | LEN_32);
-            putByte(dimension & 0xFF);
-            putByte((dimension >> 8) & 0xFF);
-            putByte((dimension >> 16) & 0xFF);
-            putByte((dimension >> 24) & 0xFF);
-        }
+        putNum(DATA, dimension);
         return dimension;
+    }
+
+    /**
+     * Writes a non-negative number as an element of the given type with the shortest length that fits (as C's
+     * _TRACE_NUM, little-endian).
+     */
+    private static void putNum(int type, long num) {
+        ieFinish();
+        int bytes;
+        if (num == 0) {
+            putByte(type | LEN_0);
+            return;
+        } else if ((num & ~0xFFL) == 0) {
+            putByte(type | LEN_8);
+            bytes = 1;
+        } else if ((num & ~0xFFFFL) == 0) {
+            putByte(type | LEN_16);
+            bytes = 2;
+        } else if ((num & ~0xFFFFFFFFL) == 0) {
+            putByte(type | LEN_32);
+            bytes = 4;
+        } else {
+            putByte(type | LEN_64);
+            bytes = 8;
+        }
+        for (int i = 0; i < bytes; i++) {
+            putByte((int) ((num >> (8 * i)) & 0xFF));
+        }
     }
 
     public static int _LAST_DIM(int dimension) {
